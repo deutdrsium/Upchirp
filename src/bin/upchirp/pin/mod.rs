@@ -3,9 +3,12 @@ mod paint;
 
 use super::*;
 use model::*;
+use windows::Win32::UI::Input::*;
 
 const RACK: i32 = 2;
 const HIDE: i32 = 3;
+const THROUGH: i32 = 4;
+const UNDO: i32 = 5;
 const SCREEN_CHANGED: u32 = WM_APP + 7;
 const CLOSE: u32 = WM_APP + 8;
 
@@ -13,7 +16,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     unsafe {
         match msg {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-            WM_CLOSE | WM_DISPLAYCHANGE => {
+            WM_CLOSE | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
                 let id = if msg == WM_CLOSE {
                     CLOSE
                 } else {
@@ -58,6 +61,22 @@ impl Window {
         }
     }
 
+    fn appearance(&self, opacity: i32, through: bool) -> Result<()> {
+        unsafe {
+            let old = GetWindowLongW(self.0, GWL_EXSTYLE) as u32;
+            let mut style = old | WS_EX_LAYERED.0;
+            if through {
+                style |= WS_EX_TRANSPARENT.0;
+            } else {
+                style &= !WS_EX_TRANSPARENT.0;
+            }
+            if old != style && SetWindowLongW(self.0, GWL_EXSTYLE, style as i32) == 0 {
+                return Err(Error::from_thread());
+            }
+            SetLayeredWindowAttributes(self.0, COLORREF(0), (opacity * 255 / 100) as u8, LWA_ALPHA)
+        }
+    }
+
     fn show(&self, r: RECT) -> Result<()> {
         let (w, h) = size(r);
         unsafe {
@@ -82,16 +101,61 @@ impl Window {
     }
 }
 
+fn work_area(monitor: HMONITOR) -> Result<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        GetMonitorInfoW(monitor, &mut info).ok()?;
+    }
+    Ok(info.rcWork)
+}
+
 fn screen() -> Result<RECT> {
     unsafe {
         let mut p = POINT::default();
         GetCursorPos(&mut p)?;
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
+        work_area(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST))
+    }
+}
+
+// Inactive windows lose ordinary mouse messages at their edges. Subscribe to
+// mouse events only during a drag and leave normal system input routing intact.
+fn drag_events(target: Option<HWND>) -> Result<()> {
+    let mouse = RAWINPUTDEVICE {
+        usUsagePage: 1,
+        usUsage: 2,
+        dwFlags: if target.is_some() {
+            RIDEV_INPUTSINK
+        } else {
+            RIDEV_REMOVE
+        },
+        hwndTarget: target.unwrap_or_default(),
+    };
+    unsafe { RegisterRawInputDevices(&[mouse], size_of::<RAWINPUTDEVICE>() as u32) }
+}
+
+fn released(msg: &MSG) -> bool {
+    let mut raw = RAWINPUT::default();
+    let mut len = size_of::<RAWINPUT>() as u32;
+    unsafe {
+        let read = GetRawInputData(
+            HRAWINPUT(msg.lParam.0 as _),
+            RID_INPUT,
+            Some((&raw mut raw).cast()),
+            &mut len,
+            size_of::<RAWINPUTHEADER>() as u32,
+        );
+        if read == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE.0 {
+            return true;
+        }
+        let up = if GetSystemMetrics(SM_SWAPBUTTON) == 0 {
+            RI_MOUSE_LEFT_BUTTON_UP
+        } else {
+            RI_MOUSE_RIGHT_BUTTON_UP
         };
-        GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut info).ok()?;
-        Ok(info.rcWork)
+        u32::from(raw.data.mouse.Anonymous.Anonymous.usButtonFlags) & up != 0
     }
 }
 
@@ -101,7 +165,14 @@ struct Drag {
     last: POINT,
 }
 
+impl Drop for Drag {
+    fn drop(&mut self) {
+        let _ = drag_events(None);
+    }
+}
+
 pub(super) struct Pins {
+    through_registered: bool,
     rack: Window,
     board: Board,
     drag: Option<Drag>,
@@ -128,7 +199,13 @@ impl Pins {
         Self::register()?;
         unsafe {
             let rack = Window::new()?;
-            for (id, key) in [(RACK, VK_F10), (HIDE, VK_F11)] {
+            let mut through_registered = false;
+            for (id, key, warning) in [
+                (RACK, VK_F10, w!("晾衣架快捷键 Ctrl+Shift+F10 已被占用。")),
+                (HIDE, VK_F11, w!("贴图显隐快捷键 Ctrl+Shift+F11 已被占用。")),
+                (THROUGH, VK_F6, w!("Ctrl+Shift+F6 不可用，已禁用贴图穿透。")),
+                (UNDO, VK_F7, w!("撤销关闭快捷键 Ctrl+Shift+F7 不可用。")),
+            ] {
                 if RegisterHotKey(
                     Some(rack.0),
                     id,
@@ -137,17 +214,13 @@ impl Pins {
                 )
                 .is_err()
                 {
-                    alert(
-                        None,
-                        if id == RACK {
-                            w!("晾衣架快捷键 Ctrl+Shift+F10 已被占用。")
-                        } else {
-                            w!("贴图显隐快捷键 Ctrl+Shift+F11 已被占用。")
-                        },
-                    );
+                    alert(None, warning);
+                } else if id == THROUGH {
+                    through_registered = true;
                 }
             }
             Ok(Self {
+                through_registered,
                 rack,
                 board: Board::default(),
                 drag: None,
@@ -157,6 +230,7 @@ impl Pins {
 
     pub fn add(&mut self, original: Image) -> Result<bool> {
         let window = Window::new()?;
+        window.appearance(100, self.board.through)?;
         window.show(original.bounds)?;
         self.board.items.push(Item::new(window, original));
         self.board.hidden = false;
@@ -166,6 +240,9 @@ impl Pins {
 
     fn refresh(&self) {
         for (i, item) in self.board.items.iter().enumerate() {
+            let _ = item
+                .window
+                .appearance(item.opacity, self.board.through && i >= self.board.count);
             if self.board.hidden || i < self.board.count {
                 item.window.hide();
             } else {
@@ -181,25 +258,14 @@ impl Pins {
 
     fn stop(&mut self) {
         if self.drag.take().is_some() {
-            unsafe {
-                let _ = KillTimer(Some(self.rack.0), 1);
-            }
             self.refresh();
         }
     }
 
-    // An inactive window cannot capture the mouse reliably outside its bounds.
-    // Sample only for the duration of a pressed drag, including outside the app.
-    fn tick(&mut self) {
+    fn drag_to(&mut self, p: POINT, down: bool) {
         let Some(d) = &mut self.drag else {
             return;
         };
-        let mut p = POINT::default();
-        if unsafe { GetCursorPos(&mut p) }.is_err() {
-            self.stop();
-            return;
-        }
-        let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
         if p == d.last && down {
             return;
         }
@@ -267,17 +333,16 @@ impl Pins {
             }
         } else if msg.message == SCREEN_CHANGED && rack {
             self.stop();
-            if let Ok(work) = screen() {
-                if self.board.rack.is_some() {
-                    self.board.rack = Some(strip(work));
-                }
-                for item in &mut self.board.items {
-                    if unsafe { MonitorFromRect(&item.free, MONITOR_DEFAULTTONULL) }.is_invalid() {
-                        let (w, h) = size(item.free);
-                        item.free = rect(work.left, work.top, w, h);
-                    }
-                }
-                self.refresh();
+            self.board.reflow(|r| unsafe {
+                work_area(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST)).ok()
+            });
+            self.refresh();
+        } else if msg.message == WM_INPUT && rack {
+            if self.drag.is_some() {
+                self.drag_to(msg.pt, !released(msg));
+            }
+            unsafe {
+                DefWindowProcW(msg.hwnd, msg.message, msg.wParam, msg.lParam);
             }
         } else if !selecting {
             match msg.message {
@@ -291,11 +356,21 @@ impl Pins {
                             }
                         }
                         HIDE => self.board.hidden = !self.board.hidden,
+                        THROUGH => self.board.toggle_through(self.through_registered),
+                        UNDO => {
+                            let count = self.board.count;
+                            if self.board.undo(Window::new).is_err() {
+                                alert(None, w!("恢复贴图失败，请重试。"));
+                            } else if self.board.count > count && self.board.rack.is_none() {
+                                self.board.rack = screen().ok().map(strip);
+                            }
+                        }
                         _ => {}
                     }
                     self.refresh();
                 }
-                WM_TIMER | WM_LBUTTONUP => self.tick(),
+                WM_LBUTTONUP => self.drag_to(msg.pt, false),
+                WM_MOUSEMOVE if self.drag.is_some() => self.drag_to(msg.pt, msg.wParam.0 & 1 != 0),
                 CLOSE if rack => {
                     self.stop();
                     self.board.rack = None;
@@ -316,7 +391,7 @@ impl Pins {
         let item = &mut self.board.items[i];
         match msg.message {
             WM_LBUTTONDOWN => {
-                if unsafe { SetTimer(Some(self.rack.0), 1, 16, None) } != 0 {
+                if drag_events(Some(self.rack.0)).is_ok() {
                     self.drag = Some(Drag {
                         index: i,
                         start: msg.pt,
@@ -325,8 +400,8 @@ impl Pins {
                 }
             }
             WM_MOUSEWHEEL if i >= self.board.count => {
-                let delta = (msg.wParam.0 >> 16) as i16;
-                item.scale(msg.pt, i32::from(delta.signum()) * 10);
+                item.wheel(msg.pt, msg.wParam);
+                let _ = item.window.appearance(item.opacity, self.board.through);
                 let _ = item.window.show(item.free);
             }
             WM_RBUTTONUP => {
@@ -335,7 +410,7 @@ impl Pins {
                 }
             }
             WM_MBUTTONUP | CLOSE => {
-                self.board.remove(i);
+                self.board.close(i);
                 self.refresh();
             }
             _ => {}
@@ -364,7 +439,17 @@ fn closing_and_dropping_release_hidden_windows() -> Result<()> {
             GetWindowLongW(first, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0,
             0
         );
-        drop(board.remove(0));
+        board.items[0].window.appearance(50, true)?;
+        assert_ne!(
+            GetWindowLongW(first, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0,
+            0
+        );
+        board.items[0].window.appearance(100, false)?;
+        assert_eq!(
+            GetWindowLongW(first, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0,
+            0
+        );
+        board.close(0);
         assert!(!IsWindow(Some(first)).as_bool());
         assert!(IsWindow(Some(second)).as_bool());
         drop(board);

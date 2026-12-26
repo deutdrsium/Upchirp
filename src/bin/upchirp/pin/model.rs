@@ -24,6 +24,8 @@ pub(super) struct Item {
     pub thumb: Image,
     pub free: RECT,
     pub zoom: i32,
+    pub opacity: i32,
+    wheel_delta: [i32; 2],
 }
 
 impl Item {
@@ -32,8 +34,24 @@ impl Item {
             window,
             free: original.bounds,
             zoom: 100,
+            opacity: 100,
+            wheel_delta: [0; 2],
             thumb: paint::thumbnail(&original),
             original,
+        }
+    }
+
+    pub fn wheel(&mut self, point: POINT, w: WPARAM) {
+        const MK_CONTROL: usize = 0x0008;
+        let ctrl = w.0 & MK_CONTROL != 0;
+        let delta = &mut self.wheel_delta[ctrl as usize];
+        *delta += i32::from((w.0 >> 16) as i16);
+        let steps = *delta / WHEEL_DELTA as i32;
+        *delta %= WHEEL_DELTA as i32;
+        if ctrl {
+            self.opacity = (self.opacity + 10 * steps).clamp(10, 100);
+        } else if steps != 0 {
+            self.scale(point, steps * 10);
         }
     }
 
@@ -58,9 +76,68 @@ pub(super) struct Board {
     pub count: usize,
     pub rack: Option<RECT>,
     pub hidden: bool,
+    pub through: bool,
+    closed: Option<(Item, Option<usize>)>,
 }
 
 impl Board {
+    pub fn toggle_through(&mut self, registered: bool) {
+        self.through = registered && !self.through;
+    }
+
+    pub fn close(&mut self, index: usize) {
+        let slot = (index < self.count).then_some(index);
+        let mut item = self.remove(index);
+        // Retain at most one selection, without a HWND or another copy of the pixels.
+        item.window = Window(HWND::default());
+        self.closed = Some((item, slot));
+    }
+
+    pub fn undo(&mut self, create: impl FnOnce() -> Result<Window>) -> Result<()> {
+        if self.closed.is_some() {
+            let window = create()?;
+            let (mut item, slot) = self.closed.take().unwrap();
+            item.window = window;
+            if let Some(i) = slot {
+                self.items.insert(i.min(self.count), item);
+                self.count += 1;
+            } else {
+                self.items.push(item);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reflow(&mut self, work_area: impl Fn(RECT) -> Option<RECT>) {
+        if let Some(work) = self.rack.and_then(&work_area) {
+            self.rack = Some(strip(work));
+        }
+        for item in self
+            .items
+            .iter_mut()
+            .chain(self.closed.iter_mut().map(|(item, _)| item))
+        {
+            if let Some(mut work) = work_area(item.free) {
+                if let Some(rack) = self.rack
+                    && rack == strip(work)
+                    && rack.bottom < work.bottom
+                {
+                    work.top = rack.bottom;
+                }
+                let (w, h) = size(item.free);
+                let x = item
+                    .free
+                    .left
+                    .clamp(work.left, (work.right - w).max(work.left));
+                let y = item
+                    .free
+                    .top
+                    .clamp(work.top, (work.bottom - h).max(work.top));
+                item.free = rect(x, y, w, h);
+            }
+        }
+    }
+
     pub fn visible_rack(&self) -> Option<RECT> {
         self.rack.filter(|_| !self.hidden)
     }
@@ -167,6 +244,69 @@ mod tests {
         item.thumb.pixels.fill(0);
         assert_eq!(item.original.pixels.len(), 280 * 100 * 4);
         assert_eq!(&item.original.pixels[556..564], &[1, 5, 7, 0, 2, 5, 7, 0]);
+    }
+
+    #[test]
+    fn wheel_respects_modifiers_precision_and_original() {
+        let mut b = board();
+        let item = &mut b.items[0];
+        let p = POINT { x: 130, y: 55 };
+        let wheel = |delta: i16, flags| WPARAM(((delta as u16 as usize) << 16) | flags);
+        item.wheel(p, wheel(-60, 8));
+        item.wheel(p, wheel(240, 0));
+        assert_eq!((item.zoom, item.opacity), (120, 100));
+        item.wheel(p, wheel(-60, 8));
+        assert_eq!((item.zoom, item.opacity), (120, 90));
+        item.wheel(p, wheel(-1200, 8));
+        assert_eq!(item.opacity, 10);
+        item.wheel(p, wheel(1200, 8));
+        assert_eq!(item.opacity, 100);
+        assert_eq!(item.original.pixels, vec![1; 800]);
+    }
+
+    #[test]
+    fn through_requires_recovery_and_hide_preserves_layout() {
+        let mut b = board();
+        b.count = 1;
+        b.toggle_through(false);
+        assert!(!b.through);
+        b.toggle_through(true);
+        b.hidden = true;
+        assert!(b.through && b.visible_rack().is_none());
+        b.toggle_through(true);
+        b.hidden = false;
+        assert!(!b.through);
+        assert_eq!(b.count, 1);
+        assert_eq!(b.items[0].original.pixels[0], 1);
+        assert_eq!(b.items[1].free, rect(120, 50, 20, 10));
+    }
+
+    #[test]
+    fn undo_only_last_close_and_recover_after_screen_change() {
+        let mut b = board();
+        b.count = 2;
+        b.items[0].opacity = 40;
+        b.items[0].free = rect(-1900, -180, 20, 10);
+        b.close(1);
+        b.close(0);
+        assert!(b.undo(|| Err(E_FAIL.into())).is_err());
+        b.hidden = true;
+        b.items[0].free = rect(1079, 1919, 20, 10);
+        let portrait = rect(0, 0, 1080, 1920);
+        b.reflow(|_| Some(portrait));
+        b.undo(|| Ok(Window(HWND::default()))).unwrap();
+        b.undo(|| panic!("undo was not consumed")).unwrap();
+        assert_eq!((b.items.len(), b.count), (2, 1));
+        assert_eq!(b.rack, Some(strip(portrait)));
+        assert_eq!(b.items[0].free, rect(0, 100, 20, 10));
+        assert_eq!(b.items[0].opacity, 40);
+        assert_eq!(b.items[0].original.pixels, vec![1; 800]);
+        assert_eq!(b.items[1].free, rect(1060, 1910, 20, 10));
+        b.close(1);
+        b.reflow(|_| Some(rect(-1920, 0, 1920, 1080)));
+        b.undo(|| Ok(Window(HWND::default()))).unwrap();
+        assert_eq!(b.count, 1);
+        assert_eq!(b.items[1].free, rect(-20, 1070, 20, 10));
     }
 
     #[test]
