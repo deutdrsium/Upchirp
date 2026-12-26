@@ -13,12 +13,18 @@ pub(super) fn size(r: RECT) -> (i32, i32) {
     (r.right - r.left, r.bottom - r.top)
 }
 
-pub(super) fn strip(screen: RECT) -> RECT {
+pub(super) fn strip(screen: RECT, dpi: u32) -> RECT {
     let (w, h) = size(screen);
-    rect(screen.left, screen.top, w, 100.min(h))
+    rect(
+        screen.left,
+        screen.top,
+        w,
+        (200 * dpi.max(96) as i32 / 96).min(h),
+    )
 }
 
 pub(super) struct Item {
+    pub id: u64,
     pub window: Window,
     pub original: Image,
     pub thumb: Image,
@@ -30,7 +36,10 @@ pub(super) struct Item {
 
 impl Item {
     pub fn new(window: Window, original: Image) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             window,
             free: original.bounds,
             zoom: 100,
@@ -75,6 +84,7 @@ pub(super) struct Board {
     pub items: Vec<Item>,
     pub count: usize,
     pub rack: Option<RECT>,
+    pub dpi: u32,
     pub hidden: bool,
     pub through: bool,
     closed: Option<(Item, Option<usize>)>,
@@ -110,7 +120,7 @@ impl Board {
 
     pub fn reflow(&mut self, work_area: impl Fn(RECT) -> Option<RECT>) {
         if let Some(work) = self.rack.and_then(&work_area) {
-            self.rack = Some(strip(work));
+            self.rack = Some(strip(work, self.dpi));
         }
         for item in self
             .items
@@ -119,7 +129,7 @@ impl Board {
         {
             if let Some(mut work) = work_area(item.free) {
                 if let Some(rack) = self.rack
-                    && rack == strip(work)
+                    && rack == strip(work, self.dpi)
                     && rack.bottom < work.bottom
                 {
                     work.top = rack.bottom;
@@ -142,14 +152,23 @@ impl Board {
         self.rack.filter(|_| !self.hidden)
     }
 
-    pub fn slot_width(&self, rack: RECT) -> i32 {
-        (size(rack).0 / self.count.max(1) as i32).clamp(1, 144)
+    pub fn scale(&self) -> f64 {
+        self.dpi.max(96) as f64 / 96.
+    }
+
+    pub fn card_size(&self, item: &Item) -> (f64, f64) {
+        let (w, h) = size(item.thumb.bounds);
+        let slot = self.rack.map_or(118., |r| {
+            size(r).0 as f64 / self.scale() / self.count.max(1) as f64
+        });
+        let ratio = (slot.min(118.) / w as f64).min(76. / h as f64);
+        ((w as f64 * ratio).max(1.), (h as f64 * ratio).max(1.))
     }
 
     pub fn slot(&self, p: POINT) -> Option<usize> {
         let r = self.visible_rack()?;
         ((r.left..r.right).contains(&p.x) && (r.top..r.bottom).contains(&p.y))
-            .then(|| ((p.x - r.left) / self.slot_width(r)) as usize)
+            .then(|| (p.x - r.left) as usize * (self.count + 1) / size(r).0 as usize)
     }
 
     pub fn remove(&mut self, index: usize) -> Item {
@@ -170,9 +189,8 @@ impl Board {
     }
 
     pub fn place(&mut self, index: usize, point: POINT, free: RECT) {
-        let slot = self.slot(point);
         let mut item = self.remove(index);
-        if let Some(slot) = slot {
+        if let Some(slot) = self.slot(point) {
             self.items.insert(slot.min(self.count), item);
             self.count += 1;
         } else {
@@ -200,7 +218,7 @@ mod tests {
                     )
                 })
                 .collect(),
-            rack: Some(strip(rect(-1920, -200, 1920, 1080))),
+            rack: Some(strip(rect(-1920, -200, 1920, 1080), 96)),
             ..Default::default()
         }
     }
@@ -217,7 +235,7 @@ mod tests {
         b.place(0, p, target);
         assert_eq!(b.count, 1);
         assert_eq!(b.items[0].free, free);
-        for point in [POINT { x: 0, y: -190 }, POINT { x: -1, y: -100 }] {
+        for point in [POINT { x: 0, y: -190 }, POINT { x: -1, y: 0 }] {
             assert!(b.slot(point).is_none());
         }
         let end = POINT { x: 45, y: 407 };
@@ -297,8 +315,8 @@ mod tests {
         b.undo(|| Ok(Window(HWND::default()))).unwrap();
         b.undo(|| panic!("undo was not consumed")).unwrap();
         assert_eq!((b.items.len(), b.count), (2, 1));
-        assert_eq!(b.rack, Some(strip(portrait)));
-        assert_eq!(b.items[0].free, rect(0, 100, 20, 10));
+        assert_eq!(b.rack, Some(strip(portrait, 96)));
+        assert_eq!(b.items[0].free, rect(0, 200, 20, 10));
         assert_eq!(b.items[0].opacity, 40);
         assert_eq!(b.items[0].original.pixels, vec![1; 800]);
         assert_eq!(b.items[1].free, rect(1060, 1910, 20, 10));
@@ -317,7 +335,7 @@ mod tests {
             b.place(i, p, RECT::default());
         }
         b.place(2, POINT { x: -1920, ..p }, RECT::default());
-        b.place(1, POINT { x: -1600, ..p }, RECT::default());
+        b.place(1, POINT { x: -400, ..p }, RECT::default());
         let rack = b.rack.take();
         assert_eq!(b.slot(p), None);
         b.rack = rack;

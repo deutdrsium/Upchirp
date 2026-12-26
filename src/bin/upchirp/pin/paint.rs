@@ -53,24 +53,40 @@ pub(super) fn image(dc: HDC, src: &Image, dst: RECT) {
     }
 }
 
-pub(super) fn rack(dc: HDC, board: &Board, client: RECT) {
+pub(super) fn rack(dc: HDC, board: &Board, client: RECT, frame: &motion::RackFrame) {
     unsafe {
         FillRect(dc, &client, GetSysColorBrush(COLOR_WINDOW));
     }
-    let slot = board.slot_width(client);
-    for (i, item) in board.items[..board.count].iter().enumerate() {
-        let (w, h) = size(item.thumb.bounds);
-        let dw = w.min(slot);
-        let dh = (h * dw / w).max(1);
-        image(
-            dc,
-            &item.thumb,
-            rect(
-                i as i32 * slot + (slot - dw) / 2,
-                (client.bottom - dh) / 2,
-                dw,
-                dh,
-            ),
-        );
+    for (pose, item) in frame.cards.iter().zip(&board.items[..board.count]) {
+        let (w, h) = board.card_size(item);
+        let (s, c) = pose.angle.sin_cos();
+        let scale = board.scale();
+        let transform = XFORM {
+            eM11: (c * scale) as f32,
+            eM12: (s * scale) as f32,
+            eM21: (-s * scale) as f32,
+            eM22: (c * scale) as f32,
+            eDx: (pose.x * scale) as f32,
+            eDy: (pose.y * scale) as f32,
+        };
+        unsafe {
+            let saved = SaveDC(dc);
+            if saved == 0 {
+                continue;
+            }
+            SetGraphicsMode(dc, GM_ADVANCED);
+            let _ = SetWorldTransform(dc, &transform);
+            image(
+                dc,
+                &item.thumb,
+                rect(
+                    -(w.round() as i32) / 2,
+                    motion::OFFSET as i32,
+                    w.round() as i32,
+                    h.round() as i32,
+                ),
+            );
+            let _ = RestoreDC(dc, saved);
+        }
     }
 }

@@ -1,8 +1,12 @@
 mod model;
+mod motion;
 mod paint;
 
 use super::*;
 use model::*;
+use motion::Motion;
+use std::time::Instant;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::*;
 
 const RACK: i32 = 2;
@@ -112,11 +116,21 @@ fn work_area(monitor: HMONITOR) -> Result<RECT> {
     Ok(info.rcWork)
 }
 
-fn screen() -> Result<RECT> {
+fn rack_dpi(monitor: HMONITOR) -> u32 {
+    let (mut x, mut y) = (96, 96);
+    unsafe {
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+    }
+    x
+}
+
+fn screen(board: &mut Board) -> Result<RECT> {
     unsafe {
         let mut p = POINT::default();
         GetCursorPos(&mut p)?;
-        work_area(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST))
+        let monitor = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+        board.dpi = rack_dpi(monitor);
+        Ok(strip(work_area(monitor)?, board.dpi))
     }
 }
 
@@ -163,6 +177,7 @@ struct Drag {
     index: usize,
     start: POINT,
     last: POINT,
+    vx: f64,
 }
 
 impl Drop for Drag {
@@ -172,6 +187,7 @@ impl Drop for Drag {
 }
 
 pub(super) struct Pins {
+    motion: Motion,
     through_registered: bool,
     rack: Window,
     board: Board,
@@ -220,6 +236,7 @@ impl Pins {
                 }
             }
             Ok(Self {
+                motion: Motion::default(),
                 through_registered,
                 rack,
                 board: Board::default(),
@@ -238,7 +255,24 @@ impl Pins {
         Ok(true)
     }
 
-    fn refresh(&self) {
+    fn refresh(&mut self) {
+        let active = self.motion.active();
+        let mut enabled = windows::core::BOOL::default();
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some((&raw mut enabled).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+            self.motion
+                .sync(&self.board, enabled.as_bool(), Instant::now());
+            if !active && self.motion.active() && SetTimer(Some(self.rack.0), 1, 16, None) == 0 {
+                self.motion.settle();
+            } else if active && !self.motion.active() {
+                let _ = KillTimer(Some(self.rack.0), 1);
+            }
+        }
         for (i, item) in self.board.items.iter().enumerate() {
             let _ = item
                 .window
@@ -272,19 +306,27 @@ impl Pins {
         let dx = p.x - d.start.x;
         let dy = p.y - d.start.y;
         if dx.abs() + dy.abs() >= 4 {
+            if p != d.last {
+                d.vx = 0.6 * d.vx + 0.4 * (p.x - d.last.x) as f64 / self.board.scale();
+            }
             let target = self.board.target(d.index, d.start, p);
             if down {
                 let window = &self.board.items[d.index].window;
-                if let Some(slot) = self.board.slot(p) {
+                if self.board.slot(p).is_some() {
                     let r = self.board.rack.unwrap();
-                    let width = self.board.slot_width(r);
-                    let left = (r.left + slot as i32 * width).min(r.right - width);
-                    let _ = window.show(rect(left, r.top, width, size(r).1));
+                    let width = (118. * self.board.scale()) as i32;
+                    let height = (76. * self.board.scale()) as i32;
+                    let left = (p.x - width / 2).clamp(r.left, (r.right - width).max(r.left));
+                    let _ = window.show(rect(left, p.y - height / 2, width, height));
                 } else {
                     let _ = window.show(target);
                 }
                 d.last = p;
             } else {
+                if self.board.slot(p).is_some() {
+                    self.motion.drop_velocity =
+                        Some((self.board.items[d.index].id, d.vx.clamp(-15., 15.)));
+                }
                 self.board.place(d.index, p, target);
             }
         }
@@ -296,7 +338,7 @@ impl Pins {
     pub fn handle(&mut self, msg: &MSG, selecting: bool) -> bool {
         let rack = msg.hwnd == self.rack.0;
         let index = if rack {
-            self.board.slot(msg.pt).filter(|i| *i < self.board.count)
+            self.motion.frame.hit(&self.board, msg.pt)
         } else {
             self.board.items.iter().position(|p| p.window.0 == msg.hwnd)
         };
@@ -315,7 +357,7 @@ impl Pins {
                 let mut client = RECT::default();
                 if GetClientRect(msg.hwnd, &mut client).is_ok() {
                     if rack {
-                        paint::rack(dc, &self.board, client);
+                        paint::rack(dc, &self.board, client, &self.motion.frame);
                     } else if let Some(i) = index {
                         let item = &self.board.items[i];
                         let preview = self
@@ -331,8 +373,21 @@ impl Pins {
                 }
                 let _ = EndPaint(msg.hwnd, &ps);
             }
+        } else if msg.message == WM_TIMER && rack && msg.wParam.0 == 1 {
+            if self.motion.active() {
+                self.motion.advance(Instant::now());
+                unsafe {
+                    if !self.motion.active() {
+                        let _ = KillTimer(Some(self.rack.0), 1);
+                    }
+                    let _ = InvalidateRect(Some(self.rack.0), None, false);
+                }
+            }
         } else if msg.message == SCREEN_CHANGED && rack {
             self.stop();
+            if let Some(r) = self.board.rack {
+                self.board.dpi = rack_dpi(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) });
+            }
             self.board.reflow(|r| unsafe {
                 work_area(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST)).ok()
             });
@@ -351,7 +406,7 @@ impl Pins {
                     match msg.wParam.0 as i32 {
                         RACK => {
                             if self.board.rack.take().is_none() || self.board.hidden {
-                                self.board.rack = screen().ok().map(strip);
+                                self.board.rack = screen(&mut self.board).ok();
                                 self.board.hidden = false;
                             }
                         }
@@ -362,7 +417,7 @@ impl Pins {
                             if self.board.undo(Window::new).is_err() {
                                 alert(None, w!("恢复贴图失败，请重试。"));
                             } else if self.board.count > count && self.board.rack.is_none() {
-                                self.board.rack = screen().ok().map(strip);
+                                self.board.rack = screen(&mut self.board).ok();
                             }
                         }
                         _ => {}
@@ -396,6 +451,7 @@ impl Pins {
                         index: i,
                         start: msg.pt,
                         last: msg.pt,
+                        vx: 0.,
                     });
                 }
             }
