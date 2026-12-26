@@ -57,7 +57,7 @@ pub(super) fn rack(dc: HDC, board: &Board, client: RECT, frame: &motion::RackFra
     unsafe {
         FillRect(dc, &client, GetSysColorBrush(COLOR_WINDOW));
     }
-    for (pose, item) in frame.cards.iter().zip(&board.items[..board.count]) {
+    for (pose, item) in frame.cards.iter().zip(&board.items[board.visible()]) {
         let (w, h) = board.card_size(item);
         let (s, c) = pose.angle.sin_cos();
         let scale = board.scale();

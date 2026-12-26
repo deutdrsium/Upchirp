@@ -47,11 +47,12 @@ impl RackFrame {
         let y = (p.y - rack.top) as f64 / board.scale();
         self.cards
             .iter()
-            .zip(&board.items[..board.count])
+            .zip(&board.items[board.visible()])
             .rposition(|(pose, item)| {
                 let (width, height) = board.card_size(item);
                 pose.id == item.id && pose.hit(x, y, width, height)
             })
+            .map(|i| i + board.visible().start)
     }
 }
 
@@ -62,6 +63,7 @@ pub(super) struct Motion {
     rest: [f64; N + 1],
     last: Option<Instant>,
     remainder: u128,
+    page: usize,
     substep: u8,
     pub drop_velocity: Option<(u64, f64)>,
 }
@@ -78,6 +80,7 @@ impl Default for Motion {
             rest: [34.; N + 1],
             last: None,
             remainder: 0,
+            page: 0,
             substep: 0,
             drop_velocity: None,
         }
@@ -98,9 +101,11 @@ impl Motion {
             return;
         };
         let width = size(rack).0 as f64 / board.scale();
-        let resize = self.frame.nodes[N].0 != width;
+        let page = board.visible();
+        let resize = self.frame.nodes[N].0 != width || page.start != self.page;
+        self.page = page.start;
         let cards = &mut self.frame.cards;
-        let items = &board.items[..board.count];
+        let items = &board.items[page];
         if !resize
             && dropped.is_none()
             && cards
@@ -151,6 +156,12 @@ impl Motion {
             cards.push(pose);
         }
         for mut pose in old {
+            if board.items[..board.count]
+                .iter()
+                .any(|item| item.id == pose.id)
+            {
+                continue;
+            }
             if pose.phase != Phase::Leaving {
                 self.v[pose.node] -= 1.5;
                 pose.phase = Phase::Leaving;
@@ -289,6 +300,93 @@ mod tests {
             ));
         }
         b
+    }
+
+    #[test]
+    fn viewport_matrix() {
+        for width in [1120, 3840] {
+            for dpi in [96, 144, 192] {
+                for n in [1, 10, 50, 100] {
+                    let mut b = board();
+                    b.items.clear();
+                    b.dpi = dpi;
+                    let r = strip(rect(-width, -80, width, 2160), dpi);
+                    b.rack = Some(r);
+                    for _ in 0..n {
+                        b.items.push(Item::new(
+                            Window(HWND::default()),
+                            Image {
+                                bounds: rect(0, 0, 118, 76),
+                                pixels: vec![2; 118 * 76 * 4],
+                            },
+                        ));
+                    }
+                    let mut m = Motion::default();
+                    let now = Instant::now();
+                    m.sync(&b, true, now);
+                    b.count = n;
+                    m.sync(&b, true, now);
+                    let mut lowest = 0f64;
+                    let mut max_y = 0f64;
+                    for tick in 0..=300 {
+                        m.advance(now + Duration::from_millis(tick * 17));
+                        max_y = max_y.max(m.frame.nodes.iter().map(|p| p.1).fold(0., f64::max));
+                        for (i, pose) in m.frame.cards.iter().enumerate() {
+                            let (s, c) = pose.angle.sin_cos();
+                            for x in [-59., 59.] {
+                                for y in [OFFSET, OFFSET + 76.] {
+                                    let px = pose.x + c * x - s * y;
+                                    let py = pose.y + s * x + c * y;
+                                    assert!((0. ..width as f64 / b.scale()).contains(&px));
+                                    assert!((0. ..size(r).1 as f64 / b.scale()).contains(&py));
+                                    lowest = lowest.max(py);
+                                }
+                            }
+                            let point = POINT {
+                                x: r.left + ((pose.x - s * 55.) * b.scale()).round() as i32,
+                                y: r.top + ((pose.y + c * 55.) * b.scale()).round() as i32,
+                            };
+                            assert_eq!(m.frame.hit(&b, point), Some(i));
+                        }
+                    }
+                    assert!(max_y + 170. <= size(r).1 as f64 / b.scale());
+                    assert!(!m.active());
+                    let mut seen = std::collections::HashSet::new();
+                    loop {
+                        assert_eq!(
+                            m.load.iter().filter(|v| **v != 0.).count(),
+                            b.visible().len()
+                        );
+                        for (i, pose) in b.visible().zip(&m.frame.cards) {
+                            assert_eq!(pose.id, b.items[i].id);
+                            let p = POINT {
+                                x: r.left + (pose.x * b.scale()).round() as i32,
+                                y: r.top + ((pose.y + 55.) * b.scale()).round() as i32,
+                            };
+                            assert_eq!(m.frame.hit(&b, p), Some(i));
+                            seen.insert(pose.id);
+                        }
+                        if b.visible().end == n {
+                            break;
+                        }
+                        assert!(b.turn(1));
+                        m.sync(&b, true, now);
+                    }
+                    assert_eq!(seen.len(), n);
+                    while b.count != 0 {
+                        let i = b.visible().start;
+                        let id = b.items[i].id;
+                        let pixels = b.items[i].original.pixels.as_ptr();
+                        b.place(i, POINT { x: 100, y: 900 }, rect(0, 900, 118, 76));
+                        let free = b.items.last().unwrap();
+                        assert_eq!((free.id, free.original.pixels.as_ptr()), (id, pixels));
+                        assert_eq!(size(free.original.bounds), (118, 76));
+                        m.sync(&b, false, now);
+                    }
+                    println!("{width}/{dpi} n={n} max_y={max_y:.1} max_bottom={lowest:.1}");
+                }
+            }
+        }
     }
 
     #[test]

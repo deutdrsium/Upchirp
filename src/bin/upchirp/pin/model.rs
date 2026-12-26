@@ -19,7 +19,7 @@ pub(super) fn strip(screen: RECT, dpi: u32) -> RECT {
         screen.left,
         screen.top,
         w,
-        (200 * dpi.max(96) as i32 / 96).min(h),
+        (288 * dpi.max(96) as i32 / 96).min(h),
     )
 }
 
@@ -83,6 +83,7 @@ pub(super) struct Board {
     // The prefix is the ordered row of thumbnails. Each item owns one original.
     pub items: Vec<Item>,
     pub count: usize,
+    page: usize,
     pub rack: Option<RECT>,
     pub dpi: u32,
     pub hidden: bool,
@@ -111,6 +112,7 @@ impl Board {
             if let Some(i) = slot {
                 self.items.insert(i.min(self.count), item);
                 self.count += 1;
+                self.page = i.min(self.count - 1) / self.capacity();
             } else {
                 self.items.push(item);
             }
@@ -156,19 +158,40 @@ impl Board {
         self.dpi.max(96) as f64 / 96.
     }
 
-    pub fn card_size(&self, item: &Item) -> (f64, f64) {
-        let (w, h) = size(item.thumb.bounds);
-        let slot = self.rack.map_or(118., |r| {
-            size(r).0 as f64 / self.scale() / self.count.max(1) as f64
-        });
-        let ratio = (slot.min(118.) / w as f64).min(76. / h as f64);
-        ((w as f64 * ratio).max(1.), (h as f64 * ratio).max(1.))
+    fn capacity(&self) -> usize {
+        self.rack.map_or(6, |r| {
+            ((size(r).0 as f64 / self.scale() / 200.) as usize).clamp(1, 6)
+        })
+    }
+
+    pub fn visible(&self) -> std::ops::Range<usize> {
+        let capacity = self.capacity();
+        let start = self.page.min(self.count.saturating_sub(1) / capacity) * capacity;
+        start..(start + capacity).min(self.count)
+    }
+
+    pub fn turn(&mut self, steps: i32) -> bool {
+        let pages = self.count.div_ceil(self.capacity());
+        if pages < 2 {
+            return false;
+        }
+        let page = self.page.min(pages - 1);
+        self.page = (page as i32 + steps).rem_euclid(pages as i32) as usize;
+        self.page != page
+    }
+
+    pub fn card_size(&self, _item: &Item) -> (f64, f64) {
+        (118., 76.)
     }
 
     pub fn slot(&self, p: POINT) -> Option<usize> {
         let r = self.visible_rack()?;
-        ((r.left..r.right).contains(&p.x) && (r.top..r.bottom).contains(&p.y))
-            .then(|| (p.x - r.left) as usize * (self.count + 1) / size(r).0 as usize)
+        ((r.left..r.right).contains(&p.x) && (r.top..r.bottom).contains(&p.y)).then(|| {
+            let page = self.visible();
+            page.start
+                + (p.x - r.left) as usize * (page.len() + 1).min(self.capacity())
+                    / size(r).0 as usize
+        })
     }
 
     pub fn remove(&mut self, index: usize) -> Item {
@@ -189,10 +212,19 @@ impl Board {
     }
 
     pub fn place(&mut self, index: usize, point: POINT, free: RECT) {
+        let page = self.visible();
+        let docked = index < self.count;
         let mut item = self.remove(index);
-        if let Some(slot) = self.slot(point) {
+        if let Some(mut slot) = self.slot(point) {
+            if docked && page.len() == 1 {
+                slot = page.start;
+            }
+            if !docked && page.len() == self.capacity() && page.end == self.count {
+                slot = self.count;
+            }
             self.items.insert(slot.min(self.count), item);
             self.count += 1;
+            self.page = slot / self.capacity();
         } else {
             item.free = free;
             self.items.push(item);
@@ -235,7 +267,7 @@ mod tests {
         b.place(0, p, target);
         assert_eq!(b.count, 1);
         assert_eq!(b.items[0].free, free);
-        for point in [POINT { x: 0, y: -190 }, POINT { x: -1, y: 0 }] {
+        for point in [POINT { x: 0, y: -190 }, POINT { x: -1, y: 88 }] {
             assert!(b.slot(point).is_none());
         }
         let end = POINT { x: 45, y: 407 };
@@ -316,7 +348,7 @@ mod tests {
         b.undo(|| panic!("undo was not consumed")).unwrap();
         assert_eq!((b.items.len(), b.count), (2, 1));
         assert_eq!(b.rack, Some(strip(portrait, 96)));
-        assert_eq!(b.items[0].free, rect(0, 200, 20, 10));
+        assert_eq!(b.items[0].free, rect(0, 288, 20, 10));
         assert_eq!(b.items[0].opacity, 40);
         assert_eq!(b.items[0].original.pixels, vec![1; 800]);
         assert_eq!(b.items[1].free, rect(1060, 1910, 20, 10));

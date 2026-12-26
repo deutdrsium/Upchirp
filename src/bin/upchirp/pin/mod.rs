@@ -1,3 +1,4 @@
+mod clock;
 mod model;
 mod motion;
 mod paint;
@@ -188,6 +189,9 @@ impl Drop for Drag {
 
 pub(super) struct Pins {
     motion: Motion,
+    clock: Option<std::sync::mpsc::SyncSender<()>>,
+    generation: usize,
+    wheel: i32,
     through_registered: bool,
     rack: Window,
     board: Board,
@@ -237,6 +241,9 @@ impl Pins {
             }
             Ok(Self {
                 motion: Motion::default(),
+                clock: None,
+                generation: 0,
+                wheel: 0,
                 through_registered,
                 rack,
                 board: Board::default(),
@@ -255,8 +262,29 @@ impl Pins {
         Ok(true)
     }
 
+    fn next_frame(&mut self) {
+        if !self.motion.active() {
+            self.clock = None;
+            return;
+        }
+        if self.clock.is_none()
+            && let Some(r) = self.board.visible_rack()
+        {
+            self.generation = self.generation.wrapping_add(1);
+            let monitor = unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) };
+            self.clock = clock::start(self.rack.0, monitor, self.generation).ok();
+        }
+        if self
+            .clock
+            .as_ref()
+            .is_none_or(|tx| tx.try_send(()).is_err())
+        {
+            self.clock = None;
+            self.motion.settle();
+        }
+    }
+
     fn refresh(&mut self) {
-        let active = self.motion.active();
         let mut enabled = windows::core::BOOL::default();
         unsafe {
             let _ = SystemParametersInfoW(
@@ -267,11 +295,9 @@ impl Pins {
             );
             self.motion
                 .sync(&self.board, enabled.as_bool(), Instant::now());
-            if !active && self.motion.active() && SetTimer(Some(self.rack.0), 1, 16, None) == 0 {
-                self.motion.settle();
-            } else if active && !self.motion.active() {
-                let _ = KillTimer(Some(self.rack.0), 1);
-            }
+        }
+        if self.clock.is_none() || !self.motion.active() {
+            self.next_frame();
         }
         for (i, item) in self.board.items.iter().enumerate() {
             let _ = item
@@ -373,18 +399,17 @@ impl Pins {
                 }
                 let _ = EndPaint(msg.hwnd, &ps);
             }
-        } else if msg.message == WM_TIMER && rack && msg.wParam.0 == 1 {
-            if self.motion.active() {
+        } else if msg.message == clock::FRAME && rack {
+            if self.clock.is_some() && msg.wParam.0 == self.generation {
                 self.motion.advance(Instant::now());
+                self.next_frame();
                 unsafe {
-                    if !self.motion.active() {
-                        let _ = KillTimer(Some(self.rack.0), 1);
-                    }
                     let _ = InvalidateRect(Some(self.rack.0), None, false);
                 }
             }
         } else if msg.message == SCREEN_CHANGED && rack {
             self.stop();
+            self.clock = None;
             if let Some(r) = self.board.rack {
                 self.board.dpi = rack_dpi(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) });
             }
@@ -423,6 +448,24 @@ impl Pins {
                         _ => {}
                     }
                     self.refresh();
+                }
+                WM_MOUSEWHEEL if rack && self.drag.is_none() => {
+                    self.wheel += i32::from((msg.wParam.0 >> 16) as i16);
+                    let pages = self.wheel / WHEEL_DELTA as i32;
+                    self.wheel %= WHEEL_DELTA as i32;
+                    if pages != 0 && self.board.turn(-pages) {
+                        self.refresh();
+                    }
+                }
+                WM_LBUTTONDOWN | WM_RBUTTONUP
+                    if rack && self.drag.is_none() && msg.wParam.0 & 4 != 0 =>
+                {
+                    if self
+                        .board
+                        .turn(if msg.message == WM_LBUTTONDOWN { 1 } else { -1 })
+                    {
+                        self.refresh();
+                    }
                 }
                 WM_LBUTTONUP => self.drag_to(msg.pt, false),
                 WM_MOUSEMOVE if self.drag.is_some() => self.drag_to(msg.pt, msg.wParam.0 & 1 != 0),
@@ -472,6 +515,36 @@ impl Pins {
             _ => {}
         }
     }
+}
+
+#[test]
+#[ignore]
+fn measure_wakes() -> Result<()> {
+    Pins::register()?;
+    let rack = Window::new()?;
+    unsafe {
+        let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTONEAREST);
+        let clock = clock::start(rack.0, monitor, 1)?;
+        let mut msg = MSG::default();
+        let mut prev = Instant::now();
+        let mut samples = vec![];
+        for _ in 0..90 {
+            clock.try_send(()).unwrap();
+            assert!(GetMessageW(&mut msg, Some(rack.0), clock::FRAME, clock::FRAME).0 > 0);
+            let now = Instant::now();
+            samples.push((now - prev).as_micros());
+            prev = now;
+        }
+        drop(clock);
+        samples.sort();
+        println!(
+            "frame wake n=90 mean {}us p50 {}us p95 {}us",
+            samples.iter().sum::<u128>() / 90,
+            samples[45],
+            samples[85]
+        );
+    }
+    Ok(())
 }
 
 #[test]
