@@ -3,6 +3,7 @@ use std::cell::RefCell;
 use windows::Win32::Graphics::DirectWrite::*;
 mod icons;
 mod paint;
+pub(crate) mod settings;
 mod shadow;
 #[cfg(test)]
 mod tests;
