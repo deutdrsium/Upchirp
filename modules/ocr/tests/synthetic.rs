@@ -11,8 +11,32 @@ use windows::{
 
 const W: u32 = 720;
 const H: u32 = 128;
+const EN: &str = "en-US";
+const ZH: &str = "zh-Hans-CN";
+const DEV: &[(&str, i32, bool, &str)] = &[
+    (EN, 44, false, "Hello Windows 2026"),
+    (ZH, 44, false, "你好世界截图识别"),
+    (ZH, 44, false, "中文 Windows 2026"),
+    (ZH, 12, false, "截图已保存，共 12 张。"),
+    (ZH, 14, true, "文件名：测试 2026.png"),
+    (EN, 14, false, "Open file  Ctrl + O"),
+    (EN, 16, true, "Save as\nNew folder"),
+    (ZH, 16, false, "编辑 Edit 100%"),
+    (ZH, 18, true, "是否删除？剩余 3 项。"),
+    (EN, 12, true, "Settings 2026"),
+];
+const HOLDOUT: &[(&str, i32, bool, &str)] = &[
+    (ZH, 12, true, "已复制到剪贴板。"),
+    (EN, 13, false, "Capture window"),
+    (ZH, 14, false, "版本 3.2，更新于 10:30"),
+    (EN, 15, true, "Undo  Ctrl + Z"),
+    (ZH, 16, true, "导出 PNG 800 x 600"),
+    (ZH, 18, false, "关闭窗口\n取消操作"),
+    (EN, 20, false, "Image size\n1920 x 1080"),
+    (ZH, 36, true, "本地文件共 28 个！"),
+];
 
-fn render(text: &str) -> Vec<u8> {
+fn render(text: &str, px: i32, dark: bool) -> Vec<u8> {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -30,7 +54,7 @@ fn render(text: &str) -> Vec<u8> {
         let mut data = ptr::null_mut();
         let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut data, None, 0).unwrap();
         let font = CreateFontW(
-            -44,
+            -px,
             0,
             0,
             0,
@@ -50,10 +74,18 @@ fn render(text: &str) -> Vec<u8> {
         let old_font = SelectObject(dc, font.into());
         let len = (W * H * 4) as usize;
         ptr::write_bytes(data.cast::<u8>(), 255, len);
-        assert!(TextOutW(dc, 24, 12, &text.encode_utf16().collect::<Vec<_>>()).as_bool());
+        for (row, line) in text.lines().enumerate() {
+            let y = 12 + row as i32 * (px + 10);
+            assert!(TextOutW(dc, 24, y, &line.encode_utf16().collect::<Vec<_>>()).as_bool());
+        }
         assert!(GdiFlush().as_bool());
         let mut pixels = slice::from_raw_parts(data.cast::<u8>(), len).to_vec();
         for p in pixels.chunks_exact_mut(4) {
+            if dark {
+                for v in &mut p[..3] {
+                    *v = !*v;
+                }
+            }
             p[3] = 0;
         }
         SelectObject(dc, old_font);
@@ -66,54 +98,85 @@ fn render(text: &str) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "requires unpackaged Windows with en-US and zh-Hans-CN OCR"]
-fn synthetic() {
-    let status = unsafe { GetCurrentPackageFullName(&mut 0, None) };
-    assert_eq!(status, APPMODEL_ERROR_NO_PACKAGE);
-    println!("package status {}", status.0);
-    for (tag, expected) in [
-        ("en-US", "Hello Windows 2026"),
-        ("zh-Hans-CN", "你好世界截图识别"),
-        ("zh-Hans-CN", "中文 Windows 2026"),
-    ] {
-        let pixels = render(expected);
-        let mut times = Vec::new();
-        for i in 0..6 {
-            let start = Instant::now();
-            let result = recognize(W, H, &pixels, tag).unwrap();
-            times.push(start.elapsed().as_micros());
-            if i == 0 {
-                println!(
-                    "{expected:?} => {:?}, {} lines, {} words",
-                    result.text,
-                    result.lines.len(),
-                    result.lines.iter().map(|l| l.words.len()).sum::<usize>()
-                );
-            }
-            assert_eq!(result.lines.len(), 1);
-            let line = &result.lines[0];
-            let bounds = line.bounds.unwrap();
-            assert!(bounds.Y < 64. && bounds.X < 60.);
-            for word in &line.words {
-                let r = word.bounds;
-                assert!(
-                    r.Width > 0.
-                        && r.Height > 0.
-                        && r.X >= bounds.X
-                        && r.Y >= bounds.Y
-                        && r.X + r.Width <= bounds.X + bounds.Width
-                        && r.Y + r.Height <= bounds.Y + bounds.Height
-                );
-            }
-            let compact = result.text.replace(' ', "");
-            if expected == "你好世界截图识别" {
-                assert!(compact.starts_with("你好世界截图识"));
-            } else {
-                assert_eq!(compact, expected.replace(' ', ""));
-            }
-        }
-        println!("us {times:?}");
-    }
-    let error = recognize(W, H, &render("Hello"), "und").unwrap_err();
+#[ignore = "requires unpackaged Windows with en-US OCR"]
+fn interface() {
+    assert_eq!(
+        unsafe { GetCurrentPackageFullName(&mut 0, None) },
+        APPMODEL_ERROR_NO_PACKAGE
+    );
+    let pixels = render("Hello Windows 2026", 44, false);
+    let error = recognize(W, H, &pixels, "und").unwrap_err();
     assert_eq!(error.code(), ERROR_NOT_SUPPORTED.to_hresult());
+    let result = recognize(W, H, &pixels, EN).unwrap();
+    assert_eq!(result.lines.len(), 1);
+    let line = &result.lines[0];
+    assert_eq!(line.text, result.text);
+    assert!(!line.words.is_empty());
+    let bounds = line.bounds.unwrap();
+    assert!(bounds.Y < 64. && bounds.X < 60.);
+    for word in &line.words {
+        let r = word.bounds;
+        assert!(
+            r.Width > 0.
+                && r.Height > 0.
+                && r.X >= bounds.X
+                && r.Y >= bounds.Y
+                && r.X + r.Width <= bounds.X + bounds.Width
+                && r.Y + r.Height <= bounds.Y + bounds.Height
+        );
+    }
+}
+
+fn edits(expected: &str, actual: &str) -> usize {
+    let mut row: Vec<_> = (0..=actual.chars().count()).collect();
+    for (i, a) in expected.chars().enumerate() {
+        let mut diagonal = i;
+        row[0] = i + 1;
+        for (j, b) in actual.chars().enumerate() {
+            let cost = (row[j].min(row[j + 1]) + 1).min(diagonal + usize::from(a != b));
+            diagonal = row[j + 1];
+            row[j + 1] = cost;
+        }
+    }
+    *row.last().unwrap()
+}
+
+#[test]
+fn whitespace_counts() {
+    assert_eq!(edits("中 A B\n文", "中AB文"), 3);
+    assert_eq!(edits("识别", "识另刂"), 2);
+    assert_eq!(edits("A B\n", "A B\n"), 0);
+}
+
+#[test]
+#[ignore = "full text evaluation with en-US and zh-Hans-CN OCR"]
+fn accuracy() {
+    let mut failures = Vec::new();
+    for (name, samples) in [("dev", DEV), ("holdout", HOLDOUT)] {
+        let (mut errors, mut chars, mut exact, mut elapsed) = (0, 0, 0, 0);
+        for &(tag, px, dark, expected) in samples {
+            let pixels = render(expected, px, dark);
+            let start = Instant::now();
+            let text = recognize(W, H, &pixels, tag).unwrap().text;
+            let us = start.elapsed().as_micros();
+            let distance = edits(expected, &text);
+            println!(
+                "{name} {tag} {px}px dark={dark} {expected:?} => {text:?} edits={distance} {us}us"
+            );
+            if text == expected {
+                exact += 1;
+            } else {
+                failures.push((expected, text));
+            }
+            chars += expected.chars().count();
+            errors += distance;
+            elapsed += us;
+        }
+        println!(
+            "{name} exact={exact}/{} CER={errors}/{chars} ({:.2}%) total={elapsed}us",
+            samples.len(),
+            errors as f64 * 100. / chars as f64
+        );
+    }
+    assert!(failures.is_empty(), "full text mismatches: {failures:?}");
 }

@@ -5,7 +5,7 @@ use windows::{
     Storage::Streams::DataWriter,
     Win32::{
         Foundation::{E_INVALIDARG, ERROR_NOT_SUPPORTED},
-        System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+        System::Com::CoIncrementMTAUsage,
     },
     core::{Error, Result},
 };
@@ -37,14 +37,13 @@ pub fn recognize(width: u32, height: u32, bgrx: &[u8], language: &str) -> Result
             "Invalid BGRX dimensions or length",
         ));
     }
+    // Keep the MTA alive for the lifetime of windows-rs's cached WinRT factories.
+    static MTA: std::sync::OnceLock<Result<()>> = std::sync::OnceLock::new();
+    MTA.get_or_init(|| unsafe { CoIncrementMTAUsage().map(|_| ()) })
+        .clone()?;
     std::thread::scope(|scope| {
         std::thread::Builder::new()
-            .spawn_scoped(scope, || {
-                unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
-                let result = run(width, height, bgrx, language);
-                unsafe { RoUninitialize() };
-                result
-            })?
+            .spawn_scoped(scope, || run(width, height, bgrx, language))?
             .join()
             .unwrap_or_else(|_| {
                 Err(Error::new(
