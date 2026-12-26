@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+#[cfg(feature = "annotate")]
+mod annotate;
 mod output;
 #[cfg(feature = "pin")]
 mod pin;
@@ -189,6 +191,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             TRAY => {
                 let _ = PostMessageW(Some(hwnd), TRAY_EVENT, w, l);
             }
+            #[cfg(feature = "annotate")]
+            WM_CHAR => {
+                // IMEs can send characters synchronously through DefWindowProcW.
+                let _ = PostMessageW(Some(hwnd), annotate::CHARACTER, w, l);
+            }
             WM_CAPTURECHANGED => {
                 let _ = PostMessageW(Some(hwnd), LOST, w, l);
             }
@@ -308,10 +315,16 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
     #[cfg(feature = "pin")]
     let mut pins = pin::Pins::new()?;
     let mut shot = None;
+    #[cfg(feature = "annotate")]
+    let mut editor = None;
     let mut last = None;
     let mut msg = MSG::default();
     loop {
         pending(hwnd, &mut shot, icon)?;
+        #[cfg(feature = "annotate")]
+        if shot.is_none() {
+            editor = None;
+        }
         match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
             0 => break,
             -1 => return Err(Error::from_thread()),
@@ -334,6 +347,10 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
         }
         if m == WM_HOTKEY || (m == TRAY_EVENT && msg.lParam.0 as u32 == WM_LBUTTONUP) {
             if shot.is_none() {
+                #[cfg(feature = "annotate")]
+                {
+                    editor = None;
+                }
                 match Shot::freeze(hwnd).and_then(|s| {
                     s.show(hwnd)?;
                     Ok(s)
@@ -346,6 +363,20 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
                 }
             }
             continue;
+        }
+        #[cfg(feature = "annotate")]
+        if let Some(s) = shot.as_ref()
+            && s.drag.is_none()
+        {
+            match annotate::handle(&mut editor, s, &msg) {
+                Ok(true) => continue,
+                Ok(false) => (),
+                Err(_) => {
+                    cancel(hwnd, &mut shot);
+                    alert(None, w!("标注失败，截图已取消。"));
+                    continue;
+                }
+            }
         }
         if m == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
             cancel(hwnd, &mut shot);
@@ -393,13 +424,16 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
                         _ => None,
                     };
                     if !repeat && let (Some(bounds), Some(message)) = (s.selected, failure) {
-                        let result =
-                            selected_pixels(&s.screens, bounds).and_then(|image| match key {
-                                #[cfg(feature = "pin")]
-                                VK_P => pins.add(image),
-                                VK_S => output::save(hwnd, image),
-                                _ => output::copy(hwnd, &image).map(|_| true),
-                            });
+                        #[cfg(feature = "annotate")]
+                        let pixels = annotate::final_image(editor.as_ref(), &s.screens, bounds);
+                        #[cfg(not(feature = "annotate"))]
+                        let pixels = selected_pixels(&s.screens, bounds);
+                        let result = pixels.and_then(|image| match key {
+                            #[cfg(feature = "pin")]
+                            VK_P => pins.add(image),
+                            VK_S => output::save(hwnd, image),
+                            _ => output::copy(hwnd, &image).map(|_| true),
+                        });
                         if complete(hwnd, &mut shot, &mut last, result).is_err() {
                             alert(Some(hwnd), message);
                         }
@@ -428,7 +462,17 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
                 }
                 _ => {}
             }
-            if (m == REDRAW || before != s.selected) && s.view.draw(s.selected).is_err() {
+            if (m == REDRAW || before != s.selected)
+                && s.view
+                    .draw_with(s.selected, |_target| {
+                        #[cfg(feature = "annotate")]
+                        if let Some(e) = editor.as_mut() {
+                            e.draw(_target, s.bounds, s.selected)?;
+                        }
+                        Ok(())
+                    })
+                    .is_err()
+            {
                 cancel(hwnd, &mut shot);
                 alert(None, w!("显示失败，请重新截图。"));
             }

@@ -6,9 +6,11 @@ license = "AGPL-3.0-only"
 
 [features]
 pin = []
+annotate = ["dep:upchirp-annotate"]
 
 [dependencies]
 png = "0.18"
+upchirp-annotate = { path = "modules/annotate", optional = true }
 
 [dependencies.windows]
 version = "0.62.2"

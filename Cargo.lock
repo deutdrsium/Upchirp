@@ -128,7 +128,16 @@ name = "upchirp"
 version = "0.1.0"
 dependencies = [
  "png",
+ "upchirp-annotate",
  "windows",
+]
+
+[[package]]
+name = "upchirp-annotate"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-numerics",
 ]
 
 [[package]]
