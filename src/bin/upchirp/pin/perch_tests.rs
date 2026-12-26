@@ -307,7 +307,7 @@ fn hidden_rack_reveal() -> Result<()> {
                     (w * s.height * 4) as usize,
                 );
             }
-            for p in data.chunks_exact_mut(4) {
+            for p in data.as_chunks_mut::<4>().0 {
                 p.swap(0, 2);
                 for c in 0..3 {
                     p[c] += ((255 - p[3]) as u16 * 205 / 255) as u8;
@@ -330,7 +330,13 @@ fn hidden_rack_reveal() -> Result<()> {
         m.sync(&board, true, now);
         assert!(m.active());
         let first = render(&m, "start")?;
-        assert!(first.chunks_exact(4).all(|p| p == [205, 205, 205, 255]));
+        assert!(
+            first
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [205, 205, 205, 255])
+        );
         for ms in [500, 32, 30, 30] {
             now += Duration::from_millis(ms);
             m.advance(now);
