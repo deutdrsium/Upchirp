@@ -1,5 +1,32 @@
 use super::*;
 
+#[path = "perch.rs"]
+mod perch;
+#[allow(unused_imports)]
+pub(super) use perch::Rack;
+
+// Temporary contract until pin::motion lands.
+#[allow(dead_code)]
+pub(super) enum Phase {
+    Landing,
+    Perched,
+    Leaving,
+}
+
+pub(super) struct CardPose {
+    pub id: u64,
+    pub x: f64,
+    pub y: f64,
+    pub angle: f64,
+    pub phase: Phase,
+    pub progress: f64,
+}
+
+pub(super) struct RackFrame {
+    pub nodes: [(f64, f64); 97],
+    pub cards: Vec<CardPose>,
+}
+
 pub(super) fn thumbnail(original: &Image) -> Image {
     let (w, h) = size(original.bounds);
     let ratio = (140.0 / w as f64).min(96.0 / h as f64).min(1.0);
