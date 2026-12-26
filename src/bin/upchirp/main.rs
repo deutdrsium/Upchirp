@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+#[cfg(feature = "ocr")]
+mod ocr;
 mod output;
 #[cfg(test)]
 mod tests;
@@ -115,11 +117,14 @@ impl Shot {
         }
         self.view.draw(None)
     }
+    fn final_image(&self, bounds: RECT) -> Result<Image> {
+        output::crop(&self.screens, bounds)
+    }
     fn export(&self, hwnd: HWND, save: bool) -> Result<bool> {
         let Some(bounds) = self.selected else {
             return Ok(false);
         };
-        let image = output::crop(&self.screens, bounds)?;
+        let image = self.final_image(bounds)?;
         if save {
             output::save(hwnd, image)
         } else {
@@ -265,12 +270,18 @@ fn exit_menu(hwnd: HWND) -> Result<bool> {
 
 fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
     let mut shot = None;
+    #[cfg(feature = "ocr")]
+    let mut review = None;
     let mut msg = MSG::default();
     loop {
         match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
             0 => break,
             -1 => return Err(Error::from_thread()),
             _ => {}
+        }
+        #[cfg(feature = "ocr")]
+        if ocr::handle(&mut review, hwnd, &mut shot, &msg) {
+            continue;
         }
         let m = msg.message;
         if m == RESTORE_TRAY {
