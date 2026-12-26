@@ -10,7 +10,21 @@ fn event(vk: VIRTUAL_KEY, down: bool, time: u32) -> KBDLLHOOKSTRUCT {
 }
 impl Keys {
     fn key(&mut self, g: &Gesture, vk: VIRTUAL_KEY, down: bool) -> bool {
-        self.keyboard(g, &event(vk, down, 0), |_| false, || panic!(), || panic!())
+        let (win, alt) = (self.win, self.alt);
+        self.keyboard(
+            g,
+            &event(vk, down, 0),
+            |v| match v {
+                VK_LWIN => win & 1 != 0,
+                VK_RWIN => win & 2 != 0,
+                VK_LMENU => alt & 1 != 0,
+                VK_RMENU => alt & 2 != 0,
+                VK_MENU => alt != 0,
+                _ => false,
+            },
+            |_| panic!(),
+            || true,
+        )
     }
 }
 
@@ -34,13 +48,19 @@ fn short_press_exact_hold_repeat_and_release_race() {
                 };
                 let pressed = |v| v == win;
                 let send = |k: &mut Keys, down, ms| {
-                    assert!(!k.keyboard(
-                        &g,
-                        &event(win, down, start.wrapping_add(ms)),
-                        pressed,
-                        mask,
-                        wake
-                    ))
+                    assert_eq!(
+                        k.keyboard(
+                            &g,
+                            &event(win, down, start.wrapping_add(ms)),
+                            pressed,
+                            |release| {
+                                assert_eq!(release, (!down).then_some(win));
+                                mask()
+                            },
+                            wake
+                        ),
+                        !down && !timer_first && elapsed >= 400
+                    );
                 };
                 send(&mut k, true, 0);
                 send(&mut k, true, 250);
@@ -68,6 +88,250 @@ fn short_press_exact_hold_repeat_and_release_race() {
 }
 
 #[test]
+fn late_up_submits_one_ordered_pair_even_on_partial_failure_or_reentry() {
+    let front = HWND(1usize as _);
+    FOREGROUND.set(front);
+    let unused = VIRTUAL_KEY(0xe8);
+    for win in [VK_LWIN, VK_RWIN] {
+        for (submitted, repair, notified) in [
+            (0, 0, true),
+            (1, 0, true),
+            (1, 1, true),
+            (2, 0, true),
+            (3, 0, false),
+            (3, 0, true),
+        ] {
+            let g = Gesture::new();
+            let mut k = Keys::default();
+            k.key(&g, win, true);
+            let mut reentered = k;
+            let mut calls = 0;
+            let mut delivered = Vec::new();
+            let mut wakes = 0;
+            let swallow = k.keyboard(
+                &g,
+                &event(win, false, 400),
+                |v| v == win,
+                |release| {
+                    mask_hold(release, front, |batch| {
+                        calls += 1;
+                        let expected = [
+                            (unused, KEYBD_EVENT_FLAGS(0)),
+                            (unused, KEYEVENTF_KEYUP),
+                            (win, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+                        ];
+                        let (expected, n) = if calls == 1 {
+                            (&expected[..], submitted)
+                        } else {
+                            (&expected[1..2], repair)
+                        };
+                        assert_eq!(batch.len(), expected.len());
+                        for (i, item) in batch.iter().enumerate() {
+                            let key = unsafe { item.Anonymous.ki };
+                            assert_eq!(item.r#type, INPUT_KEYBOARD);
+                            assert_eq!((key.wVk, key.dwFlags), expected[i]);
+                            if i < n {
+                                let down = !key.dwFlags.contains(KEYEVENTF_KEYUP);
+                                let mut injected = event(key.wVk, down, 400);
+                                injected.flags |= LLKHF_INJECTED;
+                                assert!(!reentered.keyboard(
+                                    &g,
+                                    &injected,
+                                    |_| panic!(),
+                                    |_| panic!(),
+                                    || panic!()
+                                ));
+                                delivered.push((key.wVk, down));
+                            }
+                        }
+                        n as u32
+                    })
+                },
+                || {
+                    wakes += 1;
+                    notified
+                },
+            );
+            assert_eq!(calls, if submitted == 1 { 2 } else { 1 });
+            assert_eq!(swallow, submitted == 3);
+            if !swallow {
+                delivered.push((win, false));
+            }
+            assert_eq!(delivered.iter().filter(|&&(v, _)| v == win).count(), 1);
+            assert_eq!(delivered.last(), Some(&(win, false)));
+            if submitted >= 2 || repair == 1 {
+                assert_eq!(&delivered[..2], &[(unused, true), (unused, false)]);
+            }
+            assert_eq!(wakes, usize::from(swallow));
+            assert_eq!(
+                (reentered.since, reentered.win),
+                (Some(0), if win == VK_LWIN { 1 } else { 2 })
+            );
+            assert_eq!((k.since, k.win, k.cancelled_escape), (None, 0, false));
+            assert_eq!(
+                g.phase.load(SeqCst),
+                if swallow && notified { FREE } else { IDLE }
+            );
+            g.reset();
+            k.key(&g, win, true);
+            assert_eq!(g.phase.load(SeqCst), ARMED);
+        }
+    }
+    FOREGROUND.take();
+}
+
+#[test]
+fn changed_foreground_and_already_masked_repeat_keep_physical_up() {
+    let front = HWND(1usize as _);
+    FOREGROUND.set(front);
+    for win in [VK_LWIN, VK_RWIN] {
+        for repeat in [false, true] {
+            let g = Gesture::new();
+            let mut k = Keys::default();
+            k.key(&g, win, true);
+            if repeat {
+                assert!(!k.keyboard(
+                    &g,
+                    &event(win, true, 400),
+                    |v| v == win,
+                    |release| mask_hold(release, front, |batch| {
+                        assert_eq!(batch.len(), 2);
+                        2
+                    }),
+                    || true
+                ));
+            }
+            assert!(!k.keyboard(
+                &g,
+                &event(win, false, 401),
+                |v| v == win,
+                |release| mask_hold(release, HWND(2usize as _), |_| panic!()),
+                || panic!()
+            ));
+            assert_eq!(g.phase.load(SeqCst), if repeat { FREE } else { IDLE });
+            assert_eq!(k.win, 0);
+        }
+    }
+    FOREGROUND.take();
+}
+
+#[test]
+fn pending_second_click_stays_paired_after_modifiers_are_released() {
+    for phase in [PICK, RELEASED] {
+        for next in [ACTIVE, ABORT, IDLE] {
+            let g = Gesture::new();
+            let mut k = Keys::default();
+            k.key(&g, VK_LWIN, true);
+            if phase == PICK {
+                k.key(&g, VK_LMENU, true);
+            }
+            assert!(k.mouse(
+                &g,
+                WM_LBUTTONDOWN,
+                A,
+                |v| v == VK_LWIN || phase == PICK && v == VK_MENU,
+                || true,
+                || true
+            ));
+            assert!(mouse(&mut k, &g, WM_LBUTTONUP, A));
+            if phase == PICK {
+                k.key(&g, VK_LMENU, false);
+            }
+            k.key(&g, VK_LWIN, false);
+            assert_eq!(g.phase.load(SeqCst), phase);
+            assert!(k.mouse(&g, WM_LBUTTONDOWN, B, |_| false, || panic!(), || panic!()));
+            assert!(!mouse(&mut k, &g, WM_MOUSEMOVE, B));
+            match next {
+                ACTIVE => assert!(g.change(phase, ACTIVE)),
+                ABORT => {
+                    let mut wakes = 0;
+                    for down in [true, true, false] {
+                        assert!(k.keyboard(
+                            &g,
+                            &event(VK_ESCAPE, down, 0),
+                            |_| false,
+                            |_| panic!(),
+                            || {
+                                wakes += 1;
+                                true
+                            }
+                        ));
+                    }
+                    assert_eq!(wakes, 1);
+                    assert_eq!(g.phase.load(SeqCst), ABORT);
+                    g.reset();
+                }
+                _ => g.reset(),
+            }
+            assert!(mouse(&mut k, &g, WM_LBUTTONUP, B));
+            assert!(!mouse(&mut k, &g, WM_LBUTTONUP, B));
+            assert_eq!(point(g.start.load(SeqCst)), A);
+            assert_eq!(point(g.end.load(SeqCst)), A);
+            g.reset();
+            k.key(&g, VK_RWIN, true);
+            assert!(mouse(&mut k, &g, WM_LBUTTONDOWN, B));
+            assert_eq!(point(g.start.load(SeqCst)), B);
+        }
+    }
+}
+
+#[test]
+fn missed_modifier_up_rearms_only_a_new_physical_press() {
+    for stale in [VK_LWIN, VK_RWIN, VK_LMENU, VK_RMENU] {
+        for win in [VK_LWIN, VK_RWIN] {
+            let g = Gesture::new();
+            let mut k = Keys::default();
+            k.key(&g, stale, true);
+            assert!(!k.keyboard(
+                &g,
+                &event(win, true, 501),
+                |_| false,
+                |_| panic!(),
+                || panic!()
+            ));
+            assert_eq!(k.since, Some(501));
+            assert_eq!(k.alt, 0);
+            let pressed = |v| v == win;
+            k.timeout(&g, 400, pressed, || panic!(), || panic!());
+            k.keyboard(
+                &g,
+                &event(win, true, 800),
+                pressed,
+                |_| panic!(),
+                || panic!(),
+            );
+            k.timeout(&g, 900, pressed, || panic!(), || panic!());
+            assert_eq!(g.phase.load(SeqCst), ARMED);
+            k.timeout(&g, 901, pressed, || true, || true);
+            assert_eq!(g.phase.load(SeqCst), FREE);
+        }
+    }
+}
+
+#[test]
+fn second_win_and_preheld_altgr_still_block_a_hold() {
+    for held in [VK_LWIN, VK_RMENU] {
+        let g = Gesture::new();
+        let mut k = Keys::default();
+        k.key(&g, held, true);
+        let pressed = |v| v == held || held == VK_RMENU && matches!(v, VK_MENU | VK_CONTROL);
+        assert!(!k.keyboard(
+            &g,
+            &event(VK_RWIN, true, 501),
+            pressed,
+            |_| panic!(),
+            || panic!()
+        ));
+        assert!(k.since.is_none());
+        assert!(k.conflict);
+        assert!(!k.key(&g, held, false));
+        assert!(!k.key(&g, VK_RWIN, true));
+        assert_eq!(g.phase.load(SeqCst), IDLE);
+        assert!(!mouse(&mut k, &g, WM_LBUTTONDOWN, B));
+    }
+}
+
+#[test]
 fn conflicts_cancel_until_the_next_physical_press() {
     let g = Gesture::new();
     let mut k = Keys::default();
@@ -89,7 +353,7 @@ fn conflicts_cancel_until_the_next_physical_press() {
             &g,
             &event(VK_LWIN, true, 0),
             |v| v == key,
-            || panic!(),
+            |_| panic!(),
             || panic!(),
         );
         assert!(k.since.is_none());
@@ -109,12 +373,12 @@ fn conflicts_cancel_until_the_next_physical_press() {
     }
     let mut injected = event(VK_RWIN, true, 0);
     injected.flags |= LLKHF_INJECTED;
-    k.keyboard(&g, &injected, |_| false, || panic!(), || panic!());
+    k.keyboard(&g, &injected, |_| false, |_| panic!(), || panic!());
     assert_eq!(g.phase.load(SeqCst), IDLE);
     k.key(&g, VK_RWIN, true);
     injected.flags |= LLKHF_UP;
     injected.time = 500;
-    k.keyboard(&g, &injected, |_| false, || panic!(), || panic!());
+    k.keyboard(&g, &injected, |_| false, |_| panic!(), || panic!());
     assert_eq!(g.phase.load(SeqCst), ARMED);
     assert!(!mouse(&mut k, &g, WM_MOUSEMOVE, A));
     k.timeout(&g, 400, |v| v == VK_RWIN, || true, || true);

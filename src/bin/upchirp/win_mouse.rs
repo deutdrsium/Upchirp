@@ -179,16 +179,16 @@ impl Keys {
         pressed: impl Fn(VIRTUAL_KEY) -> bool,
         mask: impl FnOnce() -> bool,
         wake: impl FnOnce() -> bool,
-    ) {
+    ) -> bool {
         if !self
             .since
             .is_some_and(|t| now.wrapping_sub(t) as i32 >= HOLD_MS as i32)
         {
-            return;
+            return false;
         }
         self.since = None;
         if !input.change(ARMED, BUSY) {
-            return;
+            return false;
         }
         if !self.win_pressed(&pressed)
             || blocked(&pressed)
@@ -197,9 +197,13 @@ impl Keys {
             || !mask()
         {
             input.change(BUSY, IDLE);
-        } else if input.change(BUSY, FREE) && !wake() {
+            return false;
+        }
+        if input.change(BUSY, FREE) && !wake() {
             input.change(FREE, IDLE);
         }
+        // A submitted replacement up stays delivered even if WAKE failed.
+        true
     }
     fn win_pressed(&self, pressed: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
         match self.win {
@@ -213,7 +217,7 @@ impl Keys {
         input: &Gesture,
         event: &KBDLLHOOKSTRUCT,
         pressed: impl Fn(VIRTUAL_KEY) -> bool,
-        mask: impl FnOnce() -> bool,
+        mask: impl FnOnce(Option<VIRTUAL_KEY>) -> bool,
         wake: impl FnOnce() -> bool,
     ) -> bool {
         if event.flags.contains(LLKHF_INJECTED) {
@@ -221,9 +225,16 @@ impl Keys {
         }
         let down = !event.flags.contains(LLKHF_UP);
         let vk = VIRTUAL_KEY(event.vkCode as u16);
-        // A repeat or a physical release can beat the lower-priority WM_TIMER.
-        if matches!((self.win, vk), (1, VK_LWIN) | (2, VK_RWIN)) {
-            self.timeout(input, event.time, &pressed, mask, wake);
+        if down && matches!(vk, VK_LWIN | VK_RWIN) {
+            // Async state still describes the instant before this down. Drop
+            // missed releases before treating this press as an overdue repeat.
+            let held = |left, right| u8::from(pressed(left)) | (u8::from(pressed(right)) << 1);
+            let old = self.win;
+            self.win &= held(VK_LWIN, VK_RWIN);
+            self.alt &= held(VK_LMENU, VK_RMENU);
+            if old != self.win {
+                self.disarm(input);
+            }
         }
         if vk == VK_ESCAPE {
             if self.cancelled_escape {
@@ -235,6 +246,7 @@ impl Keys {
             }
             if down && input.abort() {
                 self.cancelled_escape = true;
+                wake();
                 return true;
             }
         }
@@ -264,6 +276,16 @@ impl Keys {
                 return false;
             }
         };
+        // A repeat or a physical release can beat the lower-priority WM_TIMER.
+        let replaced = self.win == bit
+            && self.timeout(
+                input,
+                event.time,
+                &pressed,
+                || mask((!down).then_some(vk)),
+                wake,
+            )
+            && !down;
         if down {
             if self.win & bit != 0 {
                 return false;
@@ -290,7 +312,7 @@ impl Keys {
             self.disarm(input);
             self.win &= !bit;
         }
-        false
+        replaced
     }
     fn mouse(
         &mut self,
@@ -324,6 +346,10 @@ impl Keys {
             }
             return false;
         }
+        if matches!(current, PICK | RELEASED) {
+            self.swallowing = true;
+            return true;
+        }
         let frozen = current == FREE;
         if !frozen
             && (self.conflict
@@ -336,7 +362,7 @@ impl Keys {
         }
         self.swallowing = true;
         // Even if UIPI rejects the mask, keep both halves of the click
-        // away from the underlying window. Never suppress physical Win-up.
+        // away from the underlying window.
         let phase = if self.alt != 0 && !self.conflict && !blocked(&pressed) {
             PICK
         } else {
@@ -382,10 +408,12 @@ fn stop_timer() {
 }
 fn save(mut keys: Keys, now: u32) {
     if let Some(start) = keys.since {
+        let previous = KEYS.get();
+        if previous.since != keys.since || previous.win != keys.win {
+            stop_timer();
+            FOREGROUND.set(unsafe { GetForegroundWindow() });
+        }
         if TIMER.get() == 0 {
-            if KEYS.get().since.is_none() {
-                FOREGROUND.set(unsafe { GetForegroundWindow() });
-            }
             let elapsed = (now.wrapping_sub(start) as i32).max(0) as u32;
             let id = unsafe { SetTimer(None, 0, HOLD_MS.saturating_sub(elapsed), None) };
             if id == 0 {
@@ -398,9 +426,12 @@ fn save(mut keys: Keys, now: u32) {
     }
     KEYS.set(keys);
 }
-fn mask_hold() -> bool {
-    let foreground = FOREGROUND.get();
-    !foreground.is_invalid() && foreground == unsafe { GetForegroundWindow() } && mask_start()
+fn mask_hold(
+    release: Option<VIRTUAL_KEY>,
+    current: HWND,
+    send: impl FnMut(&[INPUT_EVENT]) -> u32,
+) -> bool {
+    !current.is_invalid() && current == FOREGROUND.get() && mask_start(release, send)
 }
 fn wake() -> bool {
     unsafe { PostMessageW(Some(WINDOW.get()), WAKE, WPARAM(0), LPARAM(0)).is_ok() }
@@ -410,13 +441,18 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         if code == HC_ACTION as i32 {
             let event = &*(l.0 as *const KBDLLHOOKSTRUCT);
             let mut keys = KEYS.get();
-            let was_cancelled = keys.cancelled_escape;
-            let swallow = keys.keyboard(&INPUT, event, pressed, mask_hold, wake);
-            save(keys, event.time);
+            let swallow = keys.keyboard(
+                &INPUT,
+                event,
+                pressed,
+                |release| mask_hold(release, GetForegroundWindow(), send),
+                wake,
+            );
+            // SendInput may reenter before the outer transition is saved.
+            if !event.flags.contains(LLKHF_INJECTED) {
+                save(keys, event.time);
+            }
             if swallow {
-                if !was_cancelled {
-                    wake();
-                }
                 return LRESULT(1);
             }
         }
@@ -424,36 +460,48 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
 }
 
-// An unassigned VK marks Win as used for the shell. Never swallow or
-// synthesize Win itself: the real up must balance the original down.
-fn mask_start() -> bool {
-    let events = [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP].map(|flags| INPUT_EVENT {
+use windows::Win32::UI::Input::KeyboardAndMouse::INPUT as INPUT_EVENT;
+
+fn send(events: &[INPUT_EVENT]) -> u32 {
+    unsafe { SendInput(events, size_of::<INPUT_EVENT>() as i32) }
+}
+
+// Only a late Win-up needs replacement. Queue it after both mask events in
+// one batch, otherwise the original up could reach the shell before the mask.
+fn mask_start(release: Option<VIRTUAL_KEY>, mut send: impl FnMut(&[INPUT_EVENT]) -> u32) -> bool {
+    let unused = VIRTUAL_KEY(0xe8);
+    let events = [
+        (unused, KEYBD_EVENT_FLAGS(0)),
+        (unused, KEYEVENTF_KEYUP),
+        (
+            release.unwrap_or_default(),
+            KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+        ),
+    ]
+    .map(|(key, flags)| INPUT_EVENT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(0xe8),
+                wVk: key,
                 dwFlags: flags,
                 ..Default::default()
             },
         },
     });
-    let size = size_of::<INPUT_EVENT>() as i32;
-    unsafe {
-        match SendInput(&events, size) {
-            2 => true,
-            1 => SendInput(&events[1..], size) == 1,
-            _ => false,
-        }
+    let count = if release.is_some() { 3 } else { 2 };
+    match send(&events[..count]) {
+        // Repair only the mask. An incomplete batch leaves the physical up intact.
+        1 => send(&events[1..2]) == 1 && release.is_none(),
+        n => n as usize == count,
     }
 }
-use windows::Win32::UI::Input::KeyboardAndMouse::INPUT as INPUT_EVENT;
 
 fn pressed(vk: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(vk.0 as i32) < 0 }
 }
 fn mouse_event(msg: u32, p: POINT) -> bool {
     let mut keys = KEYS.get();
-    let swallow = keys.mouse(&INPUT, msg, p, pressed, mask_start, wake);
+    let swallow = keys.mouse(&INPUT, msg, p, pressed, || mask_start(None, send), wake);
     if keys.since.is_none() {
         stop_timer();
     }
@@ -499,7 +547,13 @@ impl Hooks {
                             {
                                 stop_timer();
                                 let mut keys = KEYS.get();
-                                keys.timeout(&INPUT, msg.time, pressed, mask_hold, wake);
+                                keys.timeout(
+                                    &INPUT,
+                                    msg.time,
+                                    pressed,
+                                    || mask_hold(None, GetForegroundWindow(), send),
+                                    wake,
+                                );
                                 save(keys, msg.time);
                             } else {
                                 DispatchMessageW(&msg);
