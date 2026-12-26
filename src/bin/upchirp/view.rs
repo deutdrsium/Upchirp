@@ -6,12 +6,15 @@ use windows::Win32::Graphics::{
     Dxgi::{Common::*, *},
 };
 
+#[path = "ui/mod.rs"]
+pub mod ui;
+
 pub struct View {
     target: ID2D1RenderTarget,
     chain: IDXGISwapChain1,
     images: Vec<(ID2D1Bitmap, D2D_RECT_F)>,
-    shade: ID2D1SolidColorBrush,
-    line: ID2D1SolidColorBrush,
+    pub ui: ui::State,
+    painter: ui::Painter,
     bounds: RECT,
 }
 
@@ -94,30 +97,13 @@ impl View {
                 )?;
                 images.push((image, local(screen.bounds, bounds)));
             }
-            let shade = target.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 0.,
-                    g: 0.,
-                    b: 0.,
-                    a: 0.4,
-                },
-                None,
-            )?;
-            let line = target.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 1.,
-                    g: 1.,
-                    b: 1.,
-                    a: 1.,
-                },
-                None,
-            )?;
+            let painter = ui::Painter::new(&target)?;
             Ok(Self {
                 target,
                 chain,
                 images,
-                shade,
-                line,
+                ui: ui::State::default(),
+                painter,
                 bounds,
             })
         }
@@ -140,44 +126,46 @@ impl View {
                     None,
                 );
             }
-            self.overlay(selection);
+            let result = self.overlay(selection);
             t.EndDraw(None, None)?;
+            result?;
             // Present queues the result. It does not timestamp scan-out.
             self.chain.Present(1, DXGI_PRESENT(0)).ok()
         }
     }
 
-    fn overlay(&self, selection: Option<RECT>) {
-        let all = local(self.bounds, self.bounds);
+    pub fn layout(&self, selection: RECT) -> (ui::Layout, u32) {
+        use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
         unsafe {
-            let Some(r) = selection else {
-                self.target.FillRectangle(&all, &self.shade);
-                return;
+            let monitor = MonitorFromRect(&selection, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
             };
-            let s = local(r, self.bounds);
-            for area in [
-                D2D_RECT_F {
-                    bottom: s.top,
-                    ..all
-                },
-                D2D_RECT_F {
-                    top: s.bottom,
-                    ..all
-                },
-                D2D_RECT_F {
-                    left: 0.,
-                    right: s.left,
-                    ..s
-                },
-                D2D_RECT_F {
-                    left: s.right,
-                    right: all.right,
-                    ..s
-                },
-            ] {
-                self.target.FillRectangle(&area, &self.shade);
-            }
-            self.target.DrawRectangle(&s, &self.line, 1., None);
+            let bounds = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                info.rcMonitor
+            } else {
+                self.bounds
+            };
+            let (mut dpi, mut y) = (96, 96);
+            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y);
+            (self.ui.layout(selection, bounds, dpi), dpi)
         }
+    }
+
+    fn overlay(&self, selection: Option<RECT>) -> Result<()> {
+        let (layout, dpi) = selection.map(|r| self.layout(r)).unwrap_or_default();
+        self.painter.dim(
+            &self.ui,
+            local(self.bounds, self.bounds),
+            selection.map(|r| local(r, self.bounds)),
+            dpi,
+        );
+        // Draw the annotation preview here, above the dim and beneath the frame.
+        if let Some(r) = selection {
+            self.painter
+                .foreground(&self.ui, r, self.bounds, dpi, &layout, &self.images)?;
+        }
+        Ok(())
     }
 }
