@@ -196,10 +196,7 @@ fn one_page_matches_unlabelled_rack() -> Result<()> {
         offscreen(384, 204, |dc, client| {
             rack.page = page;
             rack.draw(dc, client, &frame, |_| Some(&image))?;
-            assert_eq!(
-                rack.indicator_bounds().is_some(),
-                page.is_some_and(|p| p.total > 1)
-            );
+            assert_eq!(rack.indicator.is_some(), page.is_some_and(|p| p.total > 1));
             Ok(())
         })
     };

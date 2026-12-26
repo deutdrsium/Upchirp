@@ -15,10 +15,6 @@ pub(super) struct Indicator {
 }
 
 impl Rack {
-    pub(in super::super) fn indicator_bounds(&self) -> Option<D2D_RECT_F> {
-        self.indicator.as_ref().map(|i| i.bounds)
-    }
-
     pub(super) fn prepare_indicator(&mut self) -> Result<()> {
         let Some(page) = self.page.filter(|p| p.total > 1) else {
             self.indicator = None;

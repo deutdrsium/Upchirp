@@ -65,18 +65,6 @@ pub(super) fn image(dc: HDC, src: &Image, dst: RECT) {
     }
 }
 
-thread_local! {
-    static INDICATOR: std::cell::Cell<Option<(HWND, RECT)>> = const { std::cell::Cell::new(None) };
-}
-
-pub(super) fn over_indicator(hwnd: HWND, point: LPARAM) -> bool {
-    INDICATOR.get().is_some_and(|(rack, r)| {
-        let x = point.0 as i16 as i32;
-        let y = (point.0 >> 16) as i16 as i32;
-        hwnd == rack && (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
-    })
-}
-
 pub(super) struct Surface {
     dc: HDC,
     bitmap: HBITMAP,
@@ -120,6 +108,13 @@ fn page_uses_visible_capacity_and_resting_rope() -> Result<()> {
     surface.update_page(&board);
     let first = surface.painter.page.unwrap();
     assert_eq!((first.current, first.total), (1, 3));
+    let mut motion = Motion::default();
+    motion.sync(&board, false, Instant::now());
+    let center = POINT {
+        x: 540,
+        y: (first.rest_y + 107. + 12.) as i32,
+    };
+    assert_eq!(motion.frame.hit(&board, center), None);
     assert!(board.turn(-1));
     surface.update_page(&board);
     let last = surface.painter.page.unwrap();
@@ -275,18 +270,6 @@ impl Surface {
             s.painter.page = page;
             s.painter.draw(s.dc, client, frame, source)?;
         }
-        INDICATOR.set(s.painter.indicator_bounds().map(|r| {
-            let scale = board.scale() as f32;
-            (
-                hwnd,
-                RECT {
-                    left: bounds.left + (r.left * scale).floor() as i32,
-                    top: bounds.top + (r.top * scale).floor() as i32,
-                    right: bounds.left + (r.right * scale).ceil() as i32,
-                    bottom: bounds.top + (r.bottom * scale).ceil() as i32,
-                },
-            )
-        }));
         unsafe {
             UpdateLayeredWindow(
                 hwnd,
