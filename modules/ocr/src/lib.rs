@@ -29,6 +29,61 @@ pub struct Word {
     pub bounds: Rect,
 }
 
+impl Recognition {
+    pub fn plain_text(&self) -> String {
+        let mut out = String::with_capacity(self.text.len());
+        for (i, line) in self.lines.iter().enumerate() {
+            if i != 0 {
+                out.push('\n');
+            }
+            let start = out.len();
+            let mut rest = line.text.as_str();
+            for (j, word) in line.words.iter().enumerate() {
+                let next = rest.trim_start();
+                let sep = &rest[..rest.len() - next.len()];
+                let Some(tail) = next.strip_prefix(&word.text) else {
+                    out.truncate(start);
+                    rest = &line.text;
+                    break;
+                };
+                if j == 0 || sep != " " || !tight_pair(&line.words[j - 1], word) {
+                    out.push_str(sep);
+                }
+                out.push_str(&word.text);
+                rest = tail;
+            }
+            out.push_str(rest);
+        }
+        out
+    }
+}
+
+fn tight_pair(left: &Word, right: &Word) -> bool {
+    let (Some(a), Some(b)) = (left.text.chars().next_back(), right.text.chars().next()) else {
+        return false;
+    };
+    let han = |c| matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{20000}'..='\u{2fa1f}');
+    let closing = "，。、；：！？）》】」』”’";
+    let opening = "（《【「『“‘";
+    let l = left.bounds;
+    let r = right.bounds;
+    let height = l.Height.max(r.Height);
+    if height <= 0. || r.X <= l.X || r.Y >= l.Y + l.Height || l.Y >= r.Y + r.Height {
+        return false;
+    }
+    // Full-width punctuation often has ink on just one side of the cell.
+    if closing.contains(a) && han(b) && left.text.chars().count() == 1 {
+        return r.X - l.X <= 1.1 * height;
+    }
+    if han(a) && opening.contains(b) && right.text.chars().count() == 1 {
+        return r.X + r.Width - l.X - l.Width <= 1.1 * height;
+    }
+    let adjacent = (han(a) && han(b))
+        || (closing.contains(b) && (han(a) || a.is_ascii_digit()))
+        || (opening.contains(a) && (han(b) || b.is_ascii_digit()));
+    adjacent && r.X - l.X - l.Width <= 0.25 * height
+}
+
 pub fn recognize(width: u32, height: u32, bgrx: &[u8], language: &str) -> Result<Recognition> {
     let size = width.checked_mul(height).and_then(|n| n.checked_mul(4));
     if bgrx.is_empty() || size.map(|n| n as usize) != Some(bgrx.len()) {
@@ -146,6 +201,88 @@ mod tests {
                 E_INVALIDARG
             );
         }
+    }
+
+    fn line(text: &str, boxes: &[(&str, f32, f32)]) -> Line {
+        Line {
+            text: text.into(),
+            bounds: None,
+            words: boxes
+                .iter()
+                .map(|&(s, x, w)| Word {
+                    text: s.into(),
+                    bounds: Rect {
+                        X: x,
+                        Y: 0.,
+                        Width: w,
+                        Height: 20.,
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn plain_text_preserves_separators_and_lines() {
+        let lines = vec![
+            line(
+                "中 文 ， 你 好 ！",
+                &[
+                    ("中", 0., 18.),
+                    ("文", 20., 18.),
+                    ("，", 42., 5.),
+                    ("你", 61., 18.),
+                    ("好", 81., 18.),
+                    ("！", 102., 4.),
+                ],
+            ),
+            line(
+                "甲 乙  丙 12 34",
+                &[
+                    ("甲", 0., 18.),
+                    ("乙", 27., 18.),
+                    ("丙", 47., 18.),
+                    ("12", 68., 17.),
+                    ("34", 86., 17.),
+                ],
+            ),
+            line(
+                "Hello, world! 中文 2026",
+                &[
+                    ("Hello,", 0., 48.),
+                    ("world!", 49., 50.),
+                    ("中文", 101., 40.),
+                    ("2026", 142., 40.),
+                ],
+            ),
+        ];
+        let raw = "中 文 ， 你 好 ！\n甲 乙  丙 12 34\nHello, world! 中文 2026";
+        let result = Recognition {
+            text: raw.into(),
+            lines,
+        };
+        assert_eq!(
+            result.plain_text(),
+            "中文，你好！\n甲 乙  丙 12 34\nHello, world! 中文 2026"
+        );
+        assert_eq!(result.text, raw);
+    }
+
+    #[test]
+    fn unaligned_words_keep_original_line() {
+        let text = "甲 乙…丙";
+        let lines = vec![line(
+            text,
+            &[("甲", 0., 18.), ("乙", 20., 18.), ("丙", 60., 18.)],
+        )];
+        assert_eq!(
+            Recognition {
+                text: text.into(),
+                lines
+            }
+            .plain_text(),
+            text
+        );
     }
 
     #[test]

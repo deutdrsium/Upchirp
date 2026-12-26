@@ -2,7 +2,7 @@ use std::{ptr, slice, time::Instant};
 use upchirp_ocr::recognize;
 use windows::{
     Win32::{
-        Foundation::{APPMODEL_ERROR_NO_PACKAGE, ERROR_NOT_SUPPORTED},
+        Foundation::{APPMODEL_ERROR_NO_PACKAGE, E_INVALIDARG, ERROR_NOT_SUPPORTED},
         Graphics::Gdi::*,
         Storage::Packaging::Appx::GetCurrentPackageFullName,
     },
@@ -105,8 +105,22 @@ fn interface() {
         APPMODEL_ERROR_NO_PACKAGE
     );
     let pixels = render("Hello Windows 2026", 44, false);
-    let error = recognize(W, H, &pixels, "und").unwrap_err();
-    assert_eq!(error.code(), ERROR_NOT_SUPPORTED.to_hresult());
+    std::thread::scope(|scope| {
+        let pixels = &pixels;
+        for tag in ["", "und"] {
+            let error = scope
+                .spawn(move || recognize(W, H, pixels, tag))
+                .join()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.code(), ERROR_NOT_SUPPORTED.to_hresult());
+        }
+    });
+    let wide = vec![0; 65536 * 4];
+    assert_eq!(
+        recognize(65536, 1, &wide, EN).unwrap_err().code(),
+        E_INVALIDARG
+    );
     let result = recognize(W, H, &pixels, EN).unwrap();
     assert_eq!(result.lines.len(), 1);
     let line = &result.lines[0];
@@ -153,30 +167,46 @@ fn whitespace_counts() {
 fn accuracy() {
     let mut failures = Vec::new();
     for (name, samples) in [("dev", DEV), ("holdout", HOLDOUT)] {
-        let (mut errors, mut chars, mut exact, mut elapsed) = (0, 0, 0, 0);
+        let mut counts = [(0, 0, 0); 3];
+        let mut elapsed = 0;
+        let compact = |s: &str| s.split_whitespace().collect::<String>();
         for &(tag, px, dark, expected) in samples {
             let pixels = render(expected, px, dark);
             let start = Instant::now();
-            let text = recognize(W, H, &pixels, tag).unwrap().text;
+            let result = recognize(W, H, &pixels, tag).unwrap();
             let us = start.elapsed().as_micros();
-            let distance = edits(expected, &text);
+            let plain = result.plain_text();
+            let text = &result.text;
+            let compact_expected = compact(expected);
+            let diagnostic = compact(text);
+            let pairs = [
+                (expected, text.as_str()),
+                (expected, plain.as_str()),
+                (compact_expected.as_str(), diagnostic.as_str()),
+            ];
+            let distances = pairs.map(|(reference, actual)| edits(reference, actual));
             println!(
-                "{name} {tag} {px}px dark={dark} {expected:?} => {text:?} edits={distance} {us}us"
+                "{name} {tag} {px}px dark={dark} {expected:?} => raw={text:?} plain={plain:?} diagnostic={diagnostic:?} edits={distances:?} {us}us"
             );
-            if text == expected {
-                exact += 1;
-            } else {
-                failures.push((expected, text));
+            for (i, (reference, actual)) in pairs.into_iter().enumerate() {
+                counts[i].0 += usize::from(reference == actual);
+                counts[i].1 += distances[i];
+                counts[i].2 += reference.chars().count();
             }
-            chars += expected.chars().count();
-            errors += distance;
+            if text != expected || plain != expected {
+                failures.push((expected, result.text, plain));
+            }
             elapsed += us;
         }
-        println!(
-            "{name} exact={exact}/{} CER={errors}/{chars} ({:.2}%) total={elapsed}us",
-            samples.len(),
-            errors as f64 * 100. / chars as f64
-        );
+        for (label, (exact, errors, chars)) in
+            ["raw", "plain", "diagnostic"].into_iter().zip(counts)
+        {
+            println!(
+                "{name} {label} exact={exact}/{} CER={errors}/{chars} ({:.2}%) OCR={elapsed}us",
+                samples.len(),
+                errors as f64 * 100. / chars as f64
+            );
+        }
     }
     assert!(failures.is_empty(), "full text mismatches: {failures:?}");
 }
