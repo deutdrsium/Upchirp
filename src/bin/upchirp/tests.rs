@@ -126,6 +126,28 @@ fn screen_toggle_and_restoration_reject_missing_or_gap_only_areas() {
 }
 
 #[test]
+fn desktop_limits_checked_before_capture() {
+    let monitor = |bounds| Monitor {
+        handle: HMONITOR::default(),
+        bounds,
+    };
+    let a = monitor(rect(-8192, 0, 0, 1));
+    assert_eq!(
+        desktop(&[a, monitor(rect(0, 0, 8192, 1))]).unwrap(),
+        rect(-8192, 0, 8192, 1)
+    );
+    assert!(desktop(&[a, monitor(rect(0, 0, 8193, 1))]).is_err());
+    assert!(
+        desktop(&[
+            monitor(rect(i32::MIN, 0, i32::MIN + 1, 1)),
+            monitor(rect(0, 0, 1, 1))
+        ])
+        .is_err()
+    );
+    assert!(desktop(&[]).is_err());
+}
+
+#[test]
 fn hidden_swap_chain_cancel_retry_and_release() -> Result<()> {
     let hwnd = window()?;
     let b = rect(-16, 0, 16, 32);
@@ -147,7 +169,21 @@ fn hidden_swap_chain_cancel_retry_and_release() -> Result<()> {
             assert_eq!(shot.as_ref().unwrap().selected, Some(b));
             complete(hwnd, &mut shot, Ok(true))?;
         } else {
-            cancel(hwnd, &mut shot);
+            // A nested message pump consumes both wake-ups while the shot is borrowed.
+            unsafe {
+                let restart = RegisterWindowMessageW(w!("TaskbarCreated"));
+                SendMessageW(hwnd, WM_DISPLAYCHANGE, None, None);
+                SendMessageW(hwnd, restart, None, None);
+                for _ in 0..2 {
+                    let mut msg = MSG::default();
+                    assert!(PeekMessageW(&mut msg, Some(hwnd), WAKE, WAKE, PM_REMOVE).as_bool());
+                    DispatchMessageW(&msg);
+                }
+            }
+            assert!(cancelled());
+            assert!(RESTORE_TRAY.replace(false)); // Never install a real tray icon in tests.
+            pending(hwnd, &mut shot, &NOTIFYICONDATAW::default())?;
+            assert!(!CANCEL.get());
         }
         assert!(shot.is_none());
         assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());

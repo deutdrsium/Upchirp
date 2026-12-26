@@ -99,13 +99,24 @@ fn crop(bounds: RECT, r: RECT) -> Result<D3D11_BOX> {
     })
 }
 
-unsafe fn rows(p: *const u8, pitch: usize, width: u32, height: u32) -> Vec<u8> {
+fn pixel_buffer(width: u32, height: u32) -> Result<Vec<u8>> {
+    let bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(E_OUTOFMEMORY)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(bytes)
+        .map_err(|_| Error::from(E_OUTOFMEMORY))?;
+    Ok(out)
+}
+
+unsafe fn rows(p: *const u8, pitch: usize, width: u32, height: u32) -> Result<Vec<u8>> {
     let bytes = width as usize * 4;
-    let mut out = Vec::with_capacity(bytes * height as usize);
+    let mut out = pixel_buffer(width, height)?;
     for y in 0..height as usize {
         out.extend_from_slice(unsafe { std::slice::from_raw_parts(p.add(y * pitch), bytes) });
     }
-    out
+    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -175,12 +186,12 @@ impl Frame {
             match &self.image {
                 Image::Dib(_, p) => {
                     let pitch = size(self.bounds)?.0 as usize * 4;
-                    Ok(rows(
+                    rows(
                         p.add(b.top as usize * pitch + b.left as usize * 4),
                         pitch,
                         w,
                         h,
-                    ))
+                    )
                 }
                 Image::Gpu(texture, ctx, rotation) => {
                     let (width, height) = size(self.bounds)?;
@@ -193,7 +204,7 @@ impl Frame {
                     let data =
                         oriented_rows(map.pData.cast(), map.RowPitch as usize, w, h, *rotation);
                     ctx.Unmap(&staging, 0);
-                    Ok(data)
+                    data
                 }
             }
         }
@@ -222,11 +233,11 @@ unsafe fn oriented_rows(
     w: u32,
     h: u32,
     r: DXGI_MODE_ROTATION,
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     if r == DXGI_MODE_ROTATION_IDENTITY {
         return unsafe { rows(p, pitch, w, h) };
     }
-    let mut data = Vec::with_capacity((w * h * 4) as usize);
+    let mut data = pixel_buffer(w, h)?;
     for y in 0..h {
         for x in 0..w {
             let (i, j) = match r {
@@ -240,7 +251,7 @@ unsafe fn oriented_rows(
             });
         }
     }
-    data
+    Ok(data)
 }
 
 fn allocate(device: &ID3D11Device, w: u32, h: u32, stage: bool) -> Result<ID3D11Texture2D> {

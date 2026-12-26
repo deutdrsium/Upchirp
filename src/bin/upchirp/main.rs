@@ -7,8 +7,8 @@ mod tests;
 mod view;
 
 use output::Image;
-use std::time::Duration;
-use upchirp::{Capture, Method, monitors};
+use std::{cell::Cell, time::Duration};
+use upchirp::{Capture, Method, Monitor, monitors};
 use windows::{
     Win32::{
         Foundation::*,
@@ -20,11 +20,29 @@ use windows::{
 };
 
 const TRAY: u32 = WM_APP + 1;
-const CANCEL: u32 = WM_APP + 2;
+const WAKE: u32 = WM_APP + 2;
+// Modal Win32 loops can dispatch the wake-up before the outer loop resumes.
+thread_local! {
+    static CANCEL:Cell<bool> = const {Cell::new(false)};
+    static RESTORE_TRAY:Cell<bool> = const {Cell::new(false)};
+}
+fn cancelled() -> bool {
+    // Deliver pending sent notifications before committing output.
+    let mut msg = MSG::default();
+    unsafe {
+        let _ = PeekMessageW(
+            &mut msg,
+            None,
+            WM_DISPLAYCHANGE,
+            WM_DISPLAYCHANGE,
+            PM_NOREMOVE,
+        );
+    }
+    CANCEL.get() || msg.message == WM_DISPLAYCHANGE
+}
 const REDRAW: u32 = WM_APP + 3;
 const LOST: u32 = WM_APP + 4;
 const TRAY_EVENT: u32 = WM_APP + 5;
-const RESTORE_TRAY: u32 = WM_APP + 6;
 const HOTKEY: i32 = 1;
 
 fn dimensions(b: RECT) -> Result<(usize, usize)> {
@@ -46,17 +64,26 @@ struct Shot {
     selected: Option<RECT>,
 }
 
+fn desktop(monitors: &[Monitor]) -> Result<RECT> {
+    let mut bounds = monitors.first().ok_or(E_FAIL)?.bounds;
+    for monitor in monitors {
+        let b = monitor.bounds;
+        dimensions(b)?;
+        bounds.left = bounds.left.min(b.left);
+        bounds.top = bounds.top.min(b.top);
+        bounds.right = bounds.right.max(b.right);
+        bounds.bottom = bounds.bottom.max(b.bottom);
+    }
+    dimensions(bounds)?;
+    Ok(bounds)
+}
+
 impl Shot {
     fn freeze(hwnd: HWND) -> Result<Self> {
         let monitors = monitors()?;
-        let mut bounds = monitors.first().ok_or(E_FAIL)?.bounds;
+        let bounds = desktop(&monitors)?;
         let mut frames = Vec::new();
         for monitor in monitors {
-            let b = monitor.bounds;
-            bounds.left = bounds.left.min(b.left);
-            bounds.top = bounds.top.min(b.top);
-            bounds.right = bounds.right.max(b.right);
-            bounds.bottom = bounds.bottom.max(b.bottom);
             frames.push(
                 Capture::open(monitor, Method::Gdi)?
                     .capture(Duration::from_secs(2))?
@@ -157,13 +184,16 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 let _ = PostMessageW(Some(hwnd), LOST, w, l);
             }
             WM_ACTIVATEAPP if w.0 == 0 && IsWindowVisible(hwnd).as_bool() => {
-                let _ = PostMessageW(Some(hwnd), CANCEL, WPARAM(0), LPARAM(0));
+                CANCEL.set(true);
+                let _ = PostMessageW(Some(hwnd), WAKE, w, l);
             }
             id if id >= 0xc000 && id == RegisterWindowMessageW(w!("TaskbarCreated")) => {
-                let _ = PostMessageW(Some(hwnd), RESTORE_TRAY, w, l);
+                RESTORE_TRAY.set(true);
+                let _ = PostMessageW(Some(hwnd), WAKE, w, l);
             }
             WM_CLOSE | WM_DISPLAYCHANGE => {
-                let _ = PostMessageW(Some(hwnd), CANCEL, WPARAM(0), LPARAM(0));
+                CANCEL.set(true);
+                let _ = PostMessageW(Some(hwnd), WAKE, w, l);
             }
             WM_PAINT => {
                 let _ = ValidateRect(Some(hwnd), None);
@@ -253,23 +283,31 @@ fn exit_menu(hwnd: HWND) -> Result<bool> {
     }
 }
 
+fn pending(hwnd: HWND, shot: &mut Option<Shot>, icon: &NOTIFYICONDATAW) -> Result<()> {
+    if CANCEL.replace(false) {
+        cancel(hwnd, shot);
+    }
+    if RESTORE_TRAY.replace(false) {
+        unsafe {
+            Shell_NotifyIconW(NIM_ADD, icon).ok()?;
+        }
+    }
+    Ok(())
+}
+
 fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
     let mut shot = None;
     let mut last = None;
     let mut msg = MSG::default();
     loop {
+        pending(hwnd, &mut shot, icon)?;
         match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
             0 => break,
             -1 => return Err(Error::from_thread()),
             _ => {}
         }
+        pending(hwnd, &mut shot, icon)?;
         let m = msg.message;
-        if m == RESTORE_TRAY {
-            unsafe {
-                Shell_NotifyIconW(NIM_ADD, icon).ok()?;
-            }
-            continue;
-        }
         if m == TRAY_EVENT && msg.lParam.0 as u32 == WM_RBUTTONUP && exit_menu(hwnd)? {
             break;
         }
@@ -288,7 +326,7 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
             }
             continue;
         }
-        if m == CANCEL || (m == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize) {
+        if m == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
             cancel(hwnd, &mut shot);
             continue;
         }
@@ -327,6 +365,10 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
                     let repeat = msg.lParam.0 & (1 << 30) != 0;
                     if !repeat && (key == VK_RETURN || (ctrl && matches!(key, VK_C | VK_S))) {
                         let result = s.export(hwnd, key == VK_S);
+                        if cancelled() {
+                            cancel(hwnd, &mut shot);
+                            continue;
+                        }
                         if matches!(result, Ok(true)) {
                             last = s.selected;
                         }

@@ -42,11 +42,18 @@ fn rotated_selection_with_padding() {
         (DXGI_MODE_ROTATION_ROTATE90, [4, 1, 5, 2, 6, 3]),
         (DXGI_MODE_ROTATION_ROTATE270, [3, 6, 2, 5, 1, 4]),
     ] {
-        let data = unsafe { oriented_rows(pixels.as_ptr().cast(), 16, 2, 3, r) };
+        let data = unsafe { oriented_rows(pixels.as_ptr().cast(), 16, 2, 3, r) }.unwrap();
         assert_eq!(
             data.iter().step_by(4).copied().collect::<Vec<_>>(),
             expected
         );
+    }
+}
+
+#[test]
+fn impossible_pixel_allocations_return_errors() {
+    for h in [u32::MAX, 1 << 30] {
+        assert_eq!(pixel_buffer(u32::MAX, h).unwrap_err().code(), E_OUTOFMEMORY);
     }
 }
 
@@ -56,7 +63,7 @@ fn padded_rows_with_nonzero_offset() {
         0u8, 0, 0, 0, 1, 2, 3, 4, 99, 99, 99, 99, 0, 0, 0, 0, 5, 6, 7, 8,
     ];
     assert_eq!(
-        unsafe { rows(pixels.as_ptr().add(4), 12, 1, 2) },
+        unsafe { rows(pixels.as_ptr().add(4), 12, 1, 2) }.unwrap(),
         [1, 2, 3, 4, 5, 6, 7, 8]
     );
 }
