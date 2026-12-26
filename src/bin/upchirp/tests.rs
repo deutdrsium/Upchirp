@@ -164,10 +164,13 @@ fn hidden_swap_chain_cancel_retry_and_release() -> Result<()> {
             selected: Some(b),
         });
         if retry {
-            assert!(complete(hwnd, &mut shot, Err(E_ACCESSDENIED.into())).is_err());
-            complete(hwnd, &mut shot, Ok(false))?;
+            let mut last = None;
+            assert!(complete(hwnd, &mut shot, &mut last, Err(E_ACCESSDENIED.into())).is_err());
+            complete(hwnd, &mut shot, &mut last, Ok(false))?;
+            assert_eq!(last, None);
             assert_eq!(shot.as_ref().unwrap().selected, Some(b));
-            complete(hwnd, &mut shot, Ok(true))?;
+            complete(hwnd, &mut shot, &mut last, Ok(true))?;
+            assert_eq!(last, Some(b));
         } else {
             // A nested message pump consumes both wake-ups while the shot is borrowed.
             unsafe {
@@ -181,6 +184,9 @@ fn hidden_swap_chain_cancel_retry_and_release() -> Result<()> {
                 }
             }
             assert!(cancelled());
+            assert!(
+                matches!(selected_pixels(&shot.as_ref().unwrap().screens,b),Err(e) if e.code()==E_ABORT)
+            );
             assert!(RESTORE_TRAY.replace(false)); // Never install a real tray icon in tests.
             pending(hwnd, &mut shot, &NOTIFYICONDATAW::default())?;
             assert!(!CANCEL.get());

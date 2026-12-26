@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 
 mod output;
+#[cfg(feature = "pin")]
+mod pin;
 mod selection;
 #[cfg(test)]
 mod tests;
@@ -132,18 +134,17 @@ impl Shot {
         }
         self.view.draw(None)
     }
-    fn export(&self, hwnd: HWND, save: bool) -> Result<bool> {
-        let Some(bounds) = self.selected else {
-            return Ok(false);
-        };
-        let image = output::crop(&self.screens, bounds)?;
-        if save {
-            output::save(hwnd, image)
-        } else {
-            output::copy(hwnd, &image)?;
-            Ok(true)
-        }
+}
+
+fn selected_pixels(screens: &[Image], bounds: RECT) -> Result<Image> {
+    if cancelled() {
+        return Err(E_ABORT.into());
     }
+    let image = output::crop(screens, bounds)?;
+    if cancelled() {
+        return Err(E_ABORT.into());
+    }
+    Ok(image)
 }
 
 fn cancel(hwnd: HWND, shot: &mut Option<Shot>) {
@@ -156,8 +157,16 @@ fn cancel(hwnd: HWND, shot: &mut Option<Shot>) {
     *shot = None;
 }
 
-fn complete(hwnd: HWND, shot: &mut Option<Shot>, result: Result<bool>) -> Result<()> {
-    if result? {
+fn complete(
+    hwnd: HWND,
+    shot: &mut Option<Shot>,
+    last: &mut Option<RECT>,
+    result: Result<bool>,
+) -> Result<()> {
+    if cancelled() {
+        cancel(hwnd, shot);
+    } else if result? {
+        *last = shot.as_ref().and_then(|s| s.selected);
         cancel(hwnd, shot);
     }
     Ok(())
@@ -296,6 +305,8 @@ fn pending(hwnd: HWND, shot: &mut Option<Shot>, icon: &NOTIFYICONDATAW) -> Resul
 }
 
 fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
+    #[cfg(feature = "pin")]
+    let mut pins = pin::Pins::new()?;
     let mut shot = None;
     let mut last = None;
     let mut msg = MSG::default();
@@ -307,6 +318,16 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
             _ => {}
         }
         pending(hwnd, &mut shot, icon)?;
+        #[cfg(feature = "pin")]
+        if pins.handle(&msg, shot.is_some()) {
+            continue;
+        }
+        if msg.hwnd != hwnd {
+            unsafe {
+                DispatchMessageW(&msg);
+            }
+            continue;
+        }
         let m = msg.message;
         if m == TRAY_EVENT && msg.lParam.0 as u32 == WM_RBUTTONUP && exit_menu(hwnd)? {
             break;
@@ -363,24 +384,24 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
                     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
                     let repeat = msg.lParam.0 & (1 << 30) != 0;
-                    if !repeat && (key == VK_RETURN || (ctrl && matches!(key, VK_C | VK_S))) {
-                        let result = s.export(hwnd, key == VK_S);
-                        if cancelled() {
-                            cancel(hwnd, &mut shot);
-                            continue;
-                        }
-                        if matches!(result, Ok(true)) {
-                            last = s.selected;
-                        }
-                        if complete(hwnd, &mut shot, result).is_err() {
-                            alert(
-                                Some(hwnd),
-                                if key == VK_S {
-                                    w!("保存失败，选区已保留。请重试。")
-                                } else {
-                                    w!("无法写入剪贴板，选区已保留。请重试。")
-                                },
-                            );
+                    let failure = match key {
+                        VK_RETURN => Some(w!("无法写入剪贴板，选区已保留。请重试。")),
+                        VK_C if ctrl => Some(w!("无法写入剪贴板，选区已保留。请重试。")),
+                        VK_S if ctrl => Some(w!("保存失败，选区已保留。请重试。")),
+                        #[cfg(feature = "pin")]
+                        VK_P if !ctrl && !shift => Some(w!("贴图失败，选区已保留。请重试。")),
+                        _ => None,
+                    };
+                    if !repeat && let (Some(bounds), Some(message)) = (s.selected, failure) {
+                        let result =
+                            selected_pixels(&s.screens, bounds).and_then(|image| match key {
+                                #[cfg(feature = "pin")]
+                                VK_P => pins.add(image),
+                                VK_S => output::save(hwnd, image),
+                                _ => output::copy(hwnd, &image).map(|_| true),
+                            });
+                        if complete(hwnd, &mut shot, &mut last, result).is_err() {
+                            alert(Some(hwnd), message);
                         }
                         continue;
                     }
