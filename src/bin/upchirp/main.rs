@@ -1,0 +1,397 @@
+#![windows_subsystem = "windows"]
+
+mod output;
+#[cfg(test)]
+mod tests;
+mod view;
+
+use output::Image;
+use std::time::Duration;
+use upchirp::{Capture, Method, monitors};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    },
+    core::{Error, Interface, PCWSTR, PWSTR, Result, w},
+};
+
+const TRAY: u32 = WM_APP + 1;
+const CANCEL: u32 = WM_APP + 2;
+const REDRAW: u32 = WM_APP + 3;
+const LOST: u32 = WM_APP + 4;
+const TRAY_EVENT: u32 = WM_APP + 5;
+const RESTORE_TRAY: u32 = WM_APP + 6;
+const HOTKEY: i32 = 1;
+
+fn dimensions(b: RECT) -> Result<(usize, usize)> {
+    let w = b.right.checked_sub(b.left).ok_or(E_INVALIDARG)?;
+    let h = b.bottom.checked_sub(b.top).ok_or(E_INVALIDARG)?;
+    if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
+        return Err(E_INVALIDARG.into());
+    }
+    Ok((w as usize, h as usize))
+}
+
+fn selection(a: POINT, b: POINT, desktop: RECT) -> Option<RECT> {
+    if a == b {
+        return None;
+    }
+    let r = RECT {
+        left: a.x.min(b.x).max(desktop.left),
+        top: a.y.min(b.y).max(desktop.top),
+        right: a.x.max(b.x).saturating_add(1).min(desktop.right),
+        bottom: a.y.max(b.y).saturating_add(1).min(desktop.bottom),
+    };
+    dimensions(r).ok().map(|_| r)
+}
+
+struct Shot {
+    screens: Vec<Image>,
+    bounds: RECT,
+    view: view::View,
+    anchor: Option<POINT>,
+    selected: Option<RECT>,
+}
+
+impl Shot {
+    fn freeze(hwnd: HWND) -> Result<Self> {
+        let monitors = monitors()?;
+        let mut bounds = monitors.first().ok_or(E_FAIL)?.bounds;
+        let mut frames = Vec::new();
+        for monitor in monitors {
+            let b = monitor.bounds;
+            bounds.left = bounds.left.min(b.left);
+            bounds.top = bounds.top.min(b.top);
+            bounds.right = bounds.right.max(b.right);
+            bounds.bottom = bounds.bottom.max(b.bottom);
+            frames.push(
+                Capture::open(monitor, Method::Gdi)?
+                    .capture(Duration::from_secs(2))?
+                    .ok_or(E_FAIL)?,
+            );
+        }
+        let (w, h) = dimensions(bounds)?;
+        let mut screens = Vec::new();
+        for f in frames {
+            screens.push(Image {
+                bounds: f.bounds(),
+                pixels: f.read_region(f.bounds())?,
+            });
+        }
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                bounds.left,
+                bounds.top,
+                w as i32,
+                h as i32,
+                SWP_NOACTIVATE,
+            )?;
+        }
+        let view = view::View::new(hwnd, bounds, &screens)?;
+        Ok(Self {
+            screens,
+            bounds,
+            view,
+            anchor: None,
+            selected: None,
+        })
+    }
+    fn show(&self, hwnd: HWND) -> Result<()> {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            if GetForegroundWindow() != hwnd {
+                return Err(E_FAIL.into());
+            }
+            let _ = SetFocus(Some(hwnd));
+            if GetFocus() != hwnd {
+                return Err(E_FAIL.into());
+            }
+        }
+        self.view.draw(None)
+    }
+    fn export(&self, hwnd: HWND, save: bool) -> Result<bool> {
+        let Some(bounds) = self.selected else {
+            return Ok(false);
+        };
+        let image = output::crop(&self.screens, bounds)?;
+        if save {
+            output::save(hwnd, image)
+        } else {
+            output::copy(hwnd, &image)?;
+            Ok(true)
+        }
+    }
+}
+
+fn cancel(hwnd: HWND, shot: &mut Option<Shot>) {
+    unsafe {
+        if GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    *shot = None;
+}
+
+fn complete(hwnd: HWND, shot: &mut Option<Shot>, result: Result<bool>) -> Result<()> {
+    if result? {
+        cancel(hwnd, shot);
+    }
+    Ok(())
+}
+
+fn alert(hwnd: Option<HWND>, message: PCWSTR) {
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            message,
+            w!("Upchirp"),
+            MB_OK | MB_ICONERROR | MB_TOPMOST,
+        );
+    }
+}
+
+unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            TRAY => {
+                let _ = PostMessageW(Some(hwnd), TRAY_EVENT, w, l);
+            }
+            WM_CAPTURECHANGED => {
+                let _ = PostMessageW(Some(hwnd), LOST, w, l);
+            }
+            WM_ACTIVATEAPP if w.0 == 0 && IsWindowVisible(hwnd).as_bool() => {
+                let _ = PostMessageW(Some(hwnd), CANCEL, WPARAM(0), LPARAM(0));
+            }
+            id if id >= 0xc000 && id == RegisterWindowMessageW(w!("TaskbarCreated")) => {
+                let _ = PostMessageW(Some(hwnd), RESTORE_TRAY, w, l);
+            }
+            WM_CLOSE | WM_DISPLAYCHANGE => {
+                let _ = PostMessageW(Some(hwnd), CANCEL, WPARAM(0), LPARAM(0));
+            }
+            WM_PAINT => {
+                let _ = ValidateRect(Some(hwnd), None);
+                let _ = PostMessageW(Some(hwnd), REDRAW, WPARAM(0), LPARAM(0));
+            }
+            WM_DESTROY => PostQuitMessage(0),
+            _ => return DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+    LRESULT(0)
+}
+
+fn window() -> Result<HWND> {
+    unsafe {
+        let class = WNDCLASSW {
+            hInstance: GetModuleHandleW(None)?.into(),
+            lpszClassName: w!("Upchirp"),
+            lpfnWndProc: Some(procedure),
+            hCursor: LoadCursorW(None, IDC_CROSS)?,
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            return Err(Error::from_thread());
+        }
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class.lpszClassName,
+            w!("Upchirp"),
+            WS_POPUP,
+            0,
+            0,
+            32,
+            32,
+            None,
+            None,
+            Some(class.hInstance),
+            None,
+        )
+    }
+}
+
+fn tray(hwnd: HWND, key: Option<VIRTUAL_KEY>) -> Result<NOTIFYICONDATAW> {
+    unsafe {
+        let mut icon = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: TRAY,
+            hIcon: LoadIconW(None, IDI_APPLICATION)?,
+            ..Default::default()
+        };
+        let tip = match key {
+            Some(VK_F8) => "Upchirp  Ctrl+Shift+F8",
+            Some(_) => "Upchirp  Ctrl+Shift+F9",
+            None => "Upchirp",
+        };
+        for (c, v) in icon.szTip.iter_mut().zip(tip.encode_utf16()) {
+            *c = v;
+        }
+        Shell_NotifyIconW(NIM_ADD, &icon).ok()?;
+        Ok(icon)
+    }
+}
+
+fn exit_menu(hwnd: HWND) -> Result<bool> {
+    unsafe {
+        let mut p = POINT::default();
+        GetCursorPos(&mut p)?;
+        let menu = CreatePopupMenu()?;
+        let result = AppendMenuW(menu, MF_STRING, 1, w!("退出")).map(|_| {
+            let _ = SetForegroundWindow(hwnd);
+            TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                p.x,
+                p.y,
+                None,
+                hwnd,
+                None,
+            )
+            .0 == 1
+        });
+        let _ = DestroyMenu(menu);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        result
+    }
+}
+
+fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
+    let mut shot = None;
+    let mut msg = MSG::default();
+    loop {
+        match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
+            0 => break,
+            -1 => return Err(Error::from_thread()),
+            _ => {}
+        }
+        let m = msg.message;
+        if m == RESTORE_TRAY {
+            unsafe {
+                Shell_NotifyIconW(NIM_ADD, icon).ok()?;
+            }
+            continue;
+        }
+        if m == TRAY_EVENT && msg.lParam.0 as u32 == WM_RBUTTONUP && exit_menu(hwnd)? {
+            break;
+        }
+        if m == WM_HOTKEY || (m == TRAY_EVENT && msg.lParam.0 as u32 == WM_LBUTTONUP) {
+            if shot.is_none() {
+                match Shot::freeze(hwnd).and_then(|s| {
+                    s.show(hwnd)?;
+                    Ok(s)
+                }) {
+                    Ok(s) => shot = Some(s),
+                    Err(_) => {
+                        cancel(hwnd, &mut shot);
+                        alert(None, w!("无法冻结或显示全部屏幕，请重试。"));
+                    }
+                }
+            }
+            continue;
+        }
+        if m == CANCEL || (m == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize) {
+            cancel(hwnd, &mut shot);
+            continue;
+        }
+        if let Some(s) = shot.as_mut() {
+            let mut draw = false;
+            match m {
+                WM_LBUTTONDOWN => {
+                    s.anchor = Some(msg.pt);
+                    s.selected = None;
+                    unsafe {
+                        SetCapture(hwnd);
+                    };
+                    draw = true;
+                }
+                WM_MOUSEMOVE | WM_LBUTTONUP if s.anchor.is_some() => {
+                    let r = selection(s.anchor.unwrap(), msg.pt, s.bounds);
+                    draw = s.selected != r;
+                    s.selected = r;
+                    if m == WM_LBUTTONUP {
+                        s.anchor = None;
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                    }
+                }
+                WM_KEYDOWN if s.anchor.is_none() && msg.lParam.0 & (1 << 30) == 0 => {
+                    let key = VIRTUAL_KEY(msg.wParam.0 as u16);
+                    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                    if key == VK_RETURN || (ctrl && matches!(key, VK_C | VK_S)) {
+                        let result = s.export(hwnd, key == VK_S);
+                        if complete(hwnd, &mut shot, result).is_err() {
+                            alert(
+                                Some(hwnd),
+                                if key == VK_S {
+                                    w!("保存失败，选区已保留。请重试。")
+                                } else {
+                                    w!("无法写入剪贴板，选区已保留。请重试。")
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                }
+                LOST if s.anchor.is_some() && unsafe { GetCapture() } != hwnd => {
+                    s.anchor = None;
+                    s.selected = None;
+                    draw = true;
+                }
+                REDRAW => draw = true,
+                _ => {}
+            }
+            if draw && s.view.draw(s.selected).is_err() {
+                cancel(hwnd, &mut shot);
+                alert(None, w!("显示失败，请重新截图。"));
+            }
+        }
+        unsafe {
+            DispatchMessageW(&msg);
+        }
+    }
+    cancel(hwnd, &mut shot);
+    Ok(())
+}
+
+fn run() -> Result<()> {
+    monitors()?;
+    let hwnd = window()?;
+    unsafe {
+        let key = [VK_F8, VK_F9].into_iter().find(|k| {
+            RegisterHotKey(
+                Some(hwnd),
+                HOTKEY,
+                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                k.0 as u32,
+            )
+            .is_ok()
+        });
+        let result = tray(hwnd, key).and_then(|icon| {
+            if key.is_none() {
+                alert(None, w!("快捷键注册失败。请左键单击托盘图标截图。"));
+            }
+            let result = events(hwnd, &icon);
+            let _ = Shell_NotifyIconW(NIM_DELETE, &icon);
+            result
+        });
+        if key.is_some() {
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
+        }
+        let _ = DestroyWindow(hwnd);
+        result
+    }
+}
+fn main() {
+    if run().is_err() {
+        alert(None, w!("Upchirp 无法运行。"));
+    }
+}
