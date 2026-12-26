@@ -227,7 +227,9 @@ fn cancel(hwnd: HWND, shot: &mut Option<Shot>) {
         }
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
-    *shot = None;
+    if let Some(s) = shot.take() {
+        view::release(s);
+    }
     win_mouse::reset();
 }
 
@@ -283,6 +285,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 let _ = PostMessageW(Some(hwnd), WAKE, w, l);
             }
             WM_CLOSE | WM_DISPLAYCHANGE => {
+                if msg == WM_DISPLAYCHANGE {
+                    view::invalidate();
+                }
                 CANCEL.set(true);
                 let _ = PostMessageW(Some(hwnd), WAKE, w, l);
             }
@@ -509,6 +514,7 @@ fn events(hwnd: HWND, icon: &mut NOTIFYICONDATAW, host: &mut settings::Host) -> 
             }) {
                 Ok(s) => shot = Some(s),
                 Err(e) => {
+                    view::invalidate();
                     cancel(hwnd, &mut shot);
                     if e.code() != E_ABORT {
                         alert(None, w!("无法冻结或显示全部屏幕，请重试。"));
@@ -694,6 +700,7 @@ fn events(hwnd: HWND, icon: &mut NOTIFYICONDATAW, host: &mut settings::Host) -> 
                 _ => {}
             }
             if (dirty || before != s.selected) && s.redraw().is_err() {
+                view::invalidate();
                 cancel(hwnd, &mut shot);
                 alert(None, w!("显示失败，请重新截图。"));
             } else if s.drag.is_none() && s.selected.is_some() && intent != Feature::Capture {
@@ -750,6 +757,7 @@ fn run() -> Result<()> {
         }
         let result = tray(hwnd, key, NIM_ADD).and_then(|mut icon| {
             let result = events(hwnd, &mut icon, &mut host);
+            view::shutdown();
             let _ = Shell_NotifyIconW(NIM_DELETE, &icon);
             result
         });

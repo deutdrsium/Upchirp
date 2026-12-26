@@ -1,4 +1,8 @@
 use super::*;
+use std::{
+    sync::{Arc, Weak},
+    thread,
+};
 use windows::Win32::Graphics::{
     Direct2D::{Common::*, *},
     Direct3D::D3D_DRIVER_TYPE_HARDWARE,
@@ -8,6 +12,52 @@ use windows::Win32::Graphics::{
 
 #[path = "ui/mod.rs"]
 pub mod ui;
+
+thread_local! {
+    static IDLE: Cell<Option<(Instant, Weak<ID3D11Device>, thread::JoinHandle<()>)>> = const { Cell::new(None) };
+    static INVALID: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn invalidate() {
+    INVALID.set(true);
+    if let Some((_, _, worker)) = IDLE.take() {
+        worker.thread().unpark();
+    }
+}
+
+pub fn shutdown() {
+    if let Some((_, _, worker)) = IDLE.take() {
+        worker.thread().unpark();
+        let _ = worker.join();
+    }
+}
+
+fn clear(device: &ID3D11Device) -> Result<()> {
+    unsafe {
+        let context = device.GetImmediateContext()?;
+        context.ClearState();
+        context.Flush();
+        device.GetDeviceRemovedReason()
+    }
+}
+
+pub fn release(shot: Shot) {
+    let device = shot.view.device();
+    drop(shot);
+    let Ok(device) = device else { return };
+    if clear(&device).is_err() || INVALID.get() {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let device = Arc::new(device);
+    let weak = Arc::downgrade(&device);
+    if let Ok(worker) = thread::Builder::new().spawn(move || {
+        thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+        drop(device);
+    }) {
+        IDLE.set(Some((deadline, weak, worker)));
+    }
+}
 
 pub struct View {
     target: ID2D1RenderTarget,
@@ -28,8 +78,24 @@ fn local(r: RECT, b: RECT) -> D2D_RECT_F {
 }
 
 impl View {
+    pub fn device(&self) -> Result<ID3D11Device> {
+        unsafe { self.chain.GetDevice() }
+    }
+
     pub fn new(hwnd: HWND, bounds: RECT, screens: &[Image]) -> Result<Self> {
-        let (w, h) = dimensions(bounds)?;
+        INVALID.set(false);
+        if let Some((deadline, weak, worker)) = IDLE.take() {
+            let device = (Instant::now() < deadline)
+                .then(|| weak.upgrade())
+                .flatten();
+            worker.thread().unpark();
+            if let Some(device) = device {
+                if let Ok(view) = Self::create(hwnd, bounds, screens, &device, true) {
+                    return Ok(view);
+                }
+                let _ = clear(&device);
+            }
+        }
         unsafe {
             let mut device = None;
             D3D11CreateDevice(
@@ -44,7 +110,32 @@ impl View {
                 None,
             )?;
             let device = device.ok_or(E_FAIL)?;
-            let factory: IDXGIFactory2 = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
+            Self::create(hwnd, bounds, screens, &device, false).inspect_err(|_| {
+                let _ = clear(&device);
+            })
+        }
+    }
+
+    fn create(
+        hwnd: HWND,
+        bounds: RECT,
+        screens: &[Image],
+        device: &ID3D11Device,
+        reused: bool,
+    ) -> Result<Self> {
+        let (w, h) = dimensions(bounds)?;
+        unsafe {
+            let adapter = device.cast::<IDXGIDevice>()?.GetAdapter()?;
+            let factory: IDXGIFactory2 = adapter.GetParent()?;
+            if reused {
+                device.GetDeviceRemovedReason()?;
+                if !factory.IsCurrent().as_bool()
+                    || factory.EnumAdapters(0)?.GetDesc()?.AdapterLuid
+                        != adapter.GetDesc()?.AdapterLuid
+                {
+                    return Err(E_FAIL.into());
+                }
+            }
             let format = DXGI_FORMAT_B8G8R8A8_UNORM;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: w as u32,
@@ -59,7 +150,7 @@ impl View {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 ..Default::default()
             };
-            let chain = factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)?;
+            let chain = factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None)?;
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let pixel_format = D2D1_PIXEL_FORMAT {

@@ -224,8 +224,12 @@ fn hidden_swap_chain_cancel_retry_and_release() -> Result<()> {
             complete(hwnd, &mut shot, &mut last, Ok(false))?;
             assert_eq!(last, None);
             assert_eq!(shot.as_ref().unwrap().selected, Some(b));
+            let device = shot.as_ref().unwrap().view.device()?;
             complete(hwnd, &mut shot, &mut last, Ok(true))?;
             assert_eq!(last, Some(b));
+            let next = view::View::new(hwnd, b, &[solid(b, 180)])?;
+            assert_eq!(next.device()?, device);
+            next.draw(None)?;
         } else {
             // A nested message pump consumes both wake-ups while the shot is borrowed.
             unsafe {
