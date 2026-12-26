@@ -9,6 +9,7 @@ mod output;
 #[cfg(feature = "pin")]
 mod pin;
 mod selection;
+mod settings;
 #[cfg(test)]
 mod tests;
 mod view;
