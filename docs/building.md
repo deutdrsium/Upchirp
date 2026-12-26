@@ -59,8 +59,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1 -Variant base
 
 | 组合 | 大小 |
 |---|---:|
-| `base` | 1,893,888 字节 |
-| `pin+ocr+annotate` | 2,528,768 字节 |
+| `base` | 1,896,960 字节 |
+| `pin+ocr+annotate` | 2,532,352 字节 |
 
 ## 第三方许可证
 
