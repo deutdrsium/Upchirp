@@ -10,24 +10,33 @@ use windows::Win32::Graphics::{
     Dxgi::{Common::*, *},
 };
 
+#[cfg(test)]
+mod tests;
 #[path = "ui/mod.rs"]
 pub mod ui;
 
 thread_local! {
-    static IDLE: Cell<Option<(Instant, Weak<ID3D11Device>, thread::JoinHandle<()>)>> = const { Cell::new(None) };
+    static IDLE: Cell<Option<(Instant, Weak<ID3D11Device>)>> = const { Cell::new(None) };
+    static RELEASE: Cell<Option<thread::JoinHandle<()>>> = const { Cell::new(None) };
     static INVALID: Cell<bool> = const { Cell::new(false) };
+}
+
+fn wake_release() {
+    if let Some(worker) = RELEASE.take() {
+        worker.thread().unpark();
+        RELEASE.set(Some(worker));
+    }
 }
 
 pub fn invalidate() {
     INVALID.set(true);
-    if let Some((_, _, worker)) = IDLE.take() {
-        worker.thread().unpark();
-    }
+    IDLE.take();
+    wake_release();
 }
 
 pub fn shutdown() {
-    if let Some((_, _, worker)) = IDLE.take() {
-        worker.thread().unpark();
+    invalidate();
+    if let Some(worker) = RELEASE.take() {
         let _ = worker.join();
     }
 }
@@ -55,7 +64,8 @@ pub fn release(shot: Shot) {
         thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
         drop(device);
     }) {
-        IDLE.set(Some((deadline, weak, worker)));
+        RELEASE.set(Some(worker));
+        IDLE.set(Some((deadline, weak)));
     }
 }
 
@@ -84,17 +94,16 @@ impl View {
 
     pub fn new(hwnd: HWND, bounds: RECT, screens: &[Image]) -> Result<Self> {
         INVALID.set(false);
-        if let Some((deadline, weak, worker)) = IDLE.take() {
-            let device = (Instant::now() < deadline)
-                .then(|| weak.upgrade())
-                .flatten();
-            worker.thread().unpark();
-            if let Some(device) = device {
-                if let Ok(view) = Self::create(hwnd, bounds, screens, &device, true) {
-                    return Ok(view);
-                }
-                let _ = clear(&device);
+        let device = IDLE
+            .take()
+            .filter(|(deadline, _)| Instant::now() < *deadline)
+            .and_then(|(_, weak)| weak.upgrade());
+        wake_release();
+        if let Some(device) = device {
+            if let Ok(view) = Self::create(hwnd, bounds, screens, &device, true) {
+                return Ok(view);
             }
+            let _ = clear(&device);
         }
         unsafe {
             let mut device = None;
