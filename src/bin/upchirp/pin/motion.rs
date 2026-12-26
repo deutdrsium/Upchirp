@@ -6,14 +6,15 @@ pub(super) const OFFSET: f64 = 17.;
 const HZ: u128 = 360;
 const SECOND: u128 = 1_000_000_000;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub(super) enum Phase {
     Landing,
+    #[default]
     Perched,
     Leaving,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub(super) struct CardPose {
     pub id: u64,
     pub x: f64,
@@ -21,8 +22,8 @@ pub(super) struct CardPose {
     pub angle: f64,
     pub phase: Phase,
     pub progress: f64,
-    omega: f64,
-    node: usize,
+    pub(super) omega: f64,
+    pub(super) node: usize,
 }
 
 impl CardPose {

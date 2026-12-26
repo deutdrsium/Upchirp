@@ -50,7 +50,7 @@ impl Window {
     fn new() -> Result<Self> {
         unsafe {
             Ok(Self(CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
                 w!("UpchirpPin"),
                 w!("Upchirp"),
                 WS_POPUP,
@@ -187,7 +187,21 @@ impl Drop for Drag {
     }
 }
 
+fn dark_theme() -> bool {
+    unsafe {
+        !SHRegGetBoolUSValueW(
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            false,
+            true,
+        )
+        .as_bool()
+    }
+}
+
 pub(super) struct Pins {
+    surface: Option<paint::Surface>,
+    dark: bool,
     motion: Motion,
     clock: Option<std::sync::mpsc::SyncSender<()>>,
     generation: usize,
@@ -240,6 +254,8 @@ impl Pins {
                 }
             }
             Ok(Self {
+                surface: None,
+                dark: dark_theme(),
                 motion: Motion::default(),
                 clock: None,
                 generation: 0,
@@ -309,11 +325,42 @@ impl Pins {
                 let _ = item.window.show(item.free);
             }
         }
-        if let Some(r) = self.board.visible_rack() {
-            let _ = self.rack.show(r);
-        } else {
-            self.rack.hide();
+        self.present();
+        if self.board.visible_rack().is_some() {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.rack.0,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
         }
+    }
+
+    fn present(&mut self) {
+        if let Some(bounds) = self.board.visible_rack() {
+            if paint::Surface::present(
+                &mut self.surface,
+                self.rack.0,
+                bounds,
+                &self.board,
+                &self.motion,
+                self.dark,
+            )
+            .is_ok()
+            {
+                return;
+            }
+            self.surface = None;
+            self.clock = None;
+            self.motion.settle();
+            self.board.rack = None;
+        }
+        self.rack.hide();
     }
 
     fn stop(&mut self) {
@@ -376,26 +423,28 @@ impl Pins {
             }
             return false;
         }
-        if msg.message == WM_PAINT {
+        if msg.message == WM_PAINT && rack {
+            unsafe {
+                let _ = ValidateRect(Some(self.rack.0), None);
+            }
+        } else if msg.message == WM_PAINT {
             unsafe {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(msg.hwnd, &mut ps);
                 let mut client = RECT::default();
-                if GetClientRect(msg.hwnd, &mut client).is_ok() {
-                    if rack {
-                        paint::rack(dc, &self.board, client, &self.motion.frame);
-                    } else if let Some(i) = index {
-                        let item = &self.board.items[i];
-                        let preview = self
-                            .drag
-                            .as_ref()
-                            .is_some_and(|d| d.index == i && self.board.slot(d.last).is_some());
-                        paint::image(
-                            dc,
-                            if preview { &item.thumb } else { &item.original },
-                            client,
-                        );
-                    }
+                if GetClientRect(msg.hwnd, &mut client).is_ok()
+                    && let Some(i) = index
+                {
+                    let item = &self.board.items[i];
+                    let preview = self
+                        .drag
+                        .as_ref()
+                        .is_some_and(|d| d.index == i && self.board.slot(d.last).is_some());
+                    paint::image(
+                        dc,
+                        if preview { &item.thumb } else { &item.original },
+                        client,
+                    );
                 }
                 let _ = EndPaint(msg.hwnd, &ps);
             }
@@ -403,13 +452,12 @@ impl Pins {
             if self.clock.is_some() && msg.wParam.0 == self.generation {
                 self.motion.advance(Instant::now());
                 self.next_frame();
-                unsafe {
-                    let _ = InvalidateRect(Some(self.rack.0), None, false);
-                }
+                self.present();
             }
         } else if msg.message == SCREEN_CHANGED && rack {
             self.stop();
             self.clock = None;
+            self.dark = dark_theme();
             if let Some(r) = self.board.rack {
                 self.board.dpi = rack_dpi(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) });
             }
