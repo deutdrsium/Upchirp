@@ -21,9 +21,10 @@ fn reverse_across_negative_portrait_and_gap() {
     let b = rect(-2, -1, 3, 3);
     let first = POINT { x: 2, y: 2 };
     let last = POINT { x: -2, y: -1 };
+    let selection = |a, b, d| Drag::begin(a, None, false).at(b, d);
     assert_eq!(selection(first, last, b), Some(b));
     assert_eq!(selection(last, first, b), Some(b));
-    assert_eq!(selection(first, first, b), None);
+    assert_eq!(selection(first, first, b), Some(rect(2, 2, 3, 3)));
     assert_eq!(selection(POINT { x: -100, y: -100 }, first, b), Some(b));
     let screens = [solid(rect(-2, -1, 0, 3), 1), solid(rect(1, 0, 3, 2), 2)];
     let data = output::crop(&screens, b).unwrap();
@@ -36,6 +37,92 @@ fn reverse_across_negative_portrait_and_gap() {
         output::crop(&screens, rect(-1, 1, 2, 2)).unwrap().pixels,
         [1, 1, 1, 1, 0, 0, 0, 0, 2, 2, 2, 2]
     );
+}
+
+fn point(x: i32, y: i32) -> POINT {
+    POINT { x, y }
+}
+
+#[test]
+fn eight_handles_keep_opposite_edges_and_grab_offset() {
+    let d = rect(-100, -100, 100, 100);
+    let r = rect(-20, -10, 20, 10);
+    for (x, l, right) in [(-18, -23, 20), (0, -20, 20), (18, -20, 17)] {
+        for (y, t, bottom) in [(-9, -8, 10), (0, -10, 10), (8, -10, 12)] {
+            let drag = Drag::begin(point(x, y), Some(r), false);
+            let expected = if x == 0 && y == 0 {
+                rect(-23, -8, 17, 12)
+            } else {
+                rect(l, t, right, bottom)
+            };
+            assert_eq!(drag.at(point(x - 3, y + 2), d), Some(expected));
+        }
+    }
+    let new = Drag::begin(point(-19, -9), Some(r), true);
+    assert_eq!(new.at(point(2, 6), d), Some(rect(-19, -9, 3, 7)));
+}
+
+#[test]
+fn clamp_move_resize_and_single_pixel() {
+    let d = rect(-50, -50, 50, 50);
+    let r = rect(-10, -10, 10, 10);
+    let drag = Drag::begin(point(0, 0), Some(r), false);
+    assert_eq!(
+        drag.at(point(i32::MAX, i32::MIN), d),
+        Some(rect(30, -50, 50, -30))
+    );
+    let drag = Drag::begin(point(9, 9), Some(r), false);
+    let pixel = rect(-10, -10, -9, -9);
+    let grip = Drag::begin(point(-9, -9), Some(pixel), false);
+    assert_eq!(grip.at(point(2, 2), d), Some(rect(-10, -10, 2, 2)));
+    assert_eq!(drag.at(point(-100, -100), d), Some(pixel));
+    assert_eq!(drag.at(point(100, 100), d), Some(rect(-10, -10, 50, 50)));
+    assert_eq!(
+        Drag::begin(point(-10, -10), Some(pixel), false).at(point(0, 0), d),
+        Some(rect(0, 0, 1, 1))
+    );
+    assert_eq!(
+        selection::nudge(pixel, d, VK_LEFT, false, true),
+        Some(pixel)
+    );
+    assert_eq!(
+        selection::nudge(pixel, d, VK_UP, true, false),
+        Some(rect(-10, -11, -9, -9))
+    );
+    assert_eq!(
+        selection::nudge(pixel, d, VK_RIGHT, false, true),
+        Some(rect(-10, -10, -8, -9))
+    );
+    assert_eq!(
+        selection::nudge(pixel, d, VK_DOWN, false, false),
+        Some(rect(-10, -9, -9, -8))
+    );
+    assert_eq!(selection::nudge(d, d, VK_LEFT, false, false), Some(d));
+}
+
+#[test]
+fn screen_toggle_and_restoration_reject_missing_or_gap_only_areas() {
+    let a = rect(-30, -10, -10, 30);
+    let b = rect(0, 0, 40, 20);
+    let d = rect(-30, -10, 40, 30);
+    let screens = [solid(a, 10), solid(b, 20)];
+    let at = point(-11, 29);
+    assert_eq!(selection::select_all(None, at, d, &screens), Some(a));
+    assert_eq!(selection::select_all(Some(a), at, d, &screens), Some(d));
+    assert_eq!(
+        selection::select_all(Some(d), point(0, 0), d, &screens),
+        Some(b)
+    );
+    assert_eq!(
+        selection::select_all(None, point(-10, 0), d, &screens),
+        None
+    );
+    assert!(selection::valid(rect(-12, 2, 3, 5), d, &screens));
+    assert!(!selection::valid(rect(-10, 2, 0, 5), d, &screens));
+    assert!(!selection::valid(rect(0, 0, 41, 1), d, &screens));
+    assert!(!selection::valid(a, b, &screens[1..]));
+    assert!(!selection::valid(rect(-5, 1, 2, 4), b, &screens[1..]));
+    assert!(selection::valid(b, b, &screens[1..]));
 }
 
 #[test]
@@ -51,7 +138,7 @@ fn hidden_swap_chain_cancel_retry_and_release() -> Result<()> {
             screens,
             bounds: b,
             view,
-            anchor: None,
+            drag: None,
             selected: Some(b),
         });
         if retry {
