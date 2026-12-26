@@ -70,8 +70,8 @@ fn animations() -> bool {
 
 pub fn available(a: &Action) -> bool {
     match a {
-        Action::Number | Action::Hang => false,
-        Action::Pin => cfg!(feature = "pin"),
+        Action::Number => false,
+        Action::Pin | Action::Hang => cfg!(feature = "pin"),
         Action::Ocr => cfg!(feature = "ocr"),
         Action::Save | Action::Cancel | Action::Copy => true,
         _ => cfg!(feature = "annotate"),
@@ -162,7 +162,8 @@ fn preferences_and_available_actions() {
                 Action::Copy | Action::Save | Action::Cancel => true,
                 Action::Pin => cfg!(feature = "pin"),
                 Action::Ocr => cfg!(feature = "ocr"),
-                Action::Number | Action::Hang => false,
+                Action::Number => false,
+                Action::Hang => cfg!(feature = "pin"),
                 _ => cfg!(feature = "annotate"),
             }
         );

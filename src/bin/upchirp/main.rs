@@ -630,6 +630,8 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
                         let result = s.deliver(action, |action, image| match action {
                             #[cfg(feature = "pin")]
                             Action::Pin => pins.add(image),
+                            #[cfg(feature = "pin")]
+                            Action::Hang => pins.hang(image),
                             Action::Save => output::save(hwnd, image),
                             Action::Copy => output::copy(hwnd, &image).map(|_| true),
                             _ => Err(E_INVALIDARG.into()),

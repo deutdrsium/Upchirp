@@ -1,11 +1,19 @@
+mod clock;
 mod model;
+mod motion;
 mod paint;
 
 use super::*;
 use model::*;
+use motion::Motion;
+use std::time::Instant;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::*;
 
 const RACK: i32 = 2;
 const HIDE: i32 = 3;
+const THROUGH: i32 = 4;
+const UNDO: i32 = 5;
 const SCREEN_CHANGED: u32 = WM_APP + 7;
 const CLOSE: u32 = WM_APP + 8;
 
@@ -13,11 +21,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     unsafe {
         match msg {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-            WM_CLOSE | WM_DISPLAYCHANGE => {
+            WM_CLOSE | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
                 let id = if msg == WM_CLOSE {
                     CLOSE
                 } else {
-                    CANCEL.set(true);
+                    if msg == WM_DISPLAYCHANGE {
+                        CANCEL.set(true);
+                    }
                     SCREEN_CHANGED
                 };
                 let _ = PostMessageW(Some(hwnd), id, w, l);
@@ -43,7 +53,7 @@ impl Window {
     fn new() -> Result<Self> {
         unsafe {
             Ok(Self(CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
                 w!("UpchirpPin"),
                 w!("Upchirp"),
                 WS_POPUP,
@@ -56,6 +66,22 @@ impl Window {
                 Some(GetModuleHandleW(None)?.into()),
                 None,
             )?))
+        }
+    }
+
+    fn appearance(&self, opacity: i32, through: bool) -> Result<()> {
+        unsafe {
+            let old = GetWindowLongW(self.0, GWL_EXSTYLE) as u32;
+            let mut style = old | WS_EX_LAYERED.0;
+            if through {
+                style |= WS_EX_TRANSPARENT.0;
+            } else {
+                style &= !WS_EX_TRANSPARENT.0;
+            }
+            if old != style && SetWindowLongW(self.0, GWL_EXSTYLE, style as i32) == 0 {
+                return Err(Error::from_thread());
+            }
+            SetLayeredWindowAttributes(self.0, COLORREF(0), (opacity * 255 / 100) as u8, LWA_ALPHA)
         }
     }
 
@@ -83,16 +109,71 @@ impl Window {
     }
 }
 
-fn screen() -> Result<RECT> {
+fn work_area(monitor: HMONITOR) -> Result<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        GetMonitorInfoW(monitor, &mut info).ok()?;
+    }
+    Ok(info.rcWork)
+}
+
+fn rack_dpi(monitor: HMONITOR) -> u32 {
+    let (mut x, mut y) = (96, 96);
+    unsafe {
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+    }
+    x
+}
+
+fn screen(board: &mut Board) -> Result<RECT> {
     unsafe {
         let mut p = POINT::default();
         GetCursorPos(&mut p)?;
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
+        let monitor = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+        board.dpi = rack_dpi(monitor);
+        Ok(strip(work_area(monitor)?, board.dpi))
+    }
+}
+
+// Inactive windows lose ordinary mouse messages at their edges. Subscribe to
+// mouse events only during a drag and leave normal system input routing intact.
+fn drag_events(target: Option<HWND>) -> Result<()> {
+    let mouse = RAWINPUTDEVICE {
+        usUsagePage: 1,
+        usUsage: 2,
+        dwFlags: if target.is_some() {
+            RIDEV_INPUTSINK
+        } else {
+            RIDEV_REMOVE
+        },
+        hwndTarget: target.unwrap_or_default(),
+    };
+    unsafe { RegisterRawInputDevices(&[mouse], size_of::<RAWINPUTDEVICE>() as u32) }
+}
+
+fn released(msg: &MSG) -> bool {
+    let mut raw = RAWINPUT::default();
+    let mut len = size_of::<RAWINPUT>() as u32;
+    unsafe {
+        let read = GetRawInputData(
+            HRAWINPUT(msg.lParam.0 as _),
+            RID_INPUT,
+            Some((&raw mut raw).cast()),
+            &mut len,
+            size_of::<RAWINPUTHEADER>() as u32,
+        );
+        if read == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE.0 {
+            return true;
+        }
+        let up = if GetSystemMetrics(SM_SWAPBUTTON) == 0 {
+            RI_MOUSE_LEFT_BUTTON_UP
+        } else {
+            RI_MOUSE_RIGHT_BUTTON_UP
         };
-        GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut info).ok()?;
-        Ok(info.rcWork)
+        u32::from(raw.data.mouse.Anonymous.Anonymous.usButtonFlags) & up != 0
     }
 }
 
@@ -100,9 +181,35 @@ struct Drag {
     index: usize,
     start: POINT,
     last: POINT,
+    vx: f64,
+}
+
+impl Drop for Drag {
+    fn drop(&mut self) {
+        let _ = drag_events(None);
+    }
+}
+
+fn dark_theme() -> bool {
+    unsafe {
+        !SHRegGetBoolUSValueW(
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            false,
+            true,
+        )
+        .as_bool()
+    }
 }
 
 pub(super) struct Pins {
+    surface: Option<paint::Surface>,
+    dark: bool,
+    motion: Motion,
+    clock: Option<std::sync::mpsc::SyncSender<()>>,
+    generation: usize,
+    wheel: i32,
+    through_registered: bool,
     rack: Window,
     board: Board,
     drag: Option<Drag>,
@@ -129,7 +236,13 @@ impl Pins {
         Self::register()?;
         unsafe {
             let rack = Window::new()?;
-            for (id, key) in [(RACK, VK_F10), (HIDE, VK_F11)] {
+            let mut through_registered = false;
+            for (id, key, warning) in [
+                (RACK, VK_F10, w!("晾衣架快捷键 Ctrl+Shift+F10 已被占用。")),
+                (HIDE, VK_F11, w!("贴图显隐快捷键 Ctrl+Shift+F11 已被占用。")),
+                (THROUGH, VK_F6, w!("Ctrl+Shift+F6 不可用，已禁用贴图穿透。")),
+                (UNDO, VK_F7, w!("撤销关闭快捷键 Ctrl+Shift+F7 不可用。")),
+            ] {
                 if RegisterHotKey(
                     Some(rack.0),
                     id,
@@ -138,17 +251,19 @@ impl Pins {
                 )
                 .is_err()
                 {
-                    alert(
-                        None,
-                        if id == RACK {
-                            w!("晾衣架快捷键 Ctrl+Shift+F10 已被占用。")
-                        } else {
-                            w!("贴图显隐快捷键 Ctrl+Shift+F11 已被占用。")
-                        },
-                    );
+                    alert(None, warning);
+                } else if id == THROUGH {
+                    through_registered = true;
                 }
             }
             Ok(Self {
+                surface: None,
+                dark: dark_theme(),
+                motion: Motion::default(),
+                clock: None,
+                generation: 0,
+                wheel: 0,
+                through_registered,
                 rack,
                 board: Board::default(),
                 drag: None,
@@ -158,6 +273,7 @@ impl Pins {
 
     pub fn add(&mut self, original: Image) -> Result<bool> {
         let item = Item::new(Window::new()?, original);
+        item.window.appearance(100, self.board.through)?;
         if cancelled() {
             return Ok(false);
         }
@@ -171,61 +287,161 @@ impl Pins {
         Ok(true)
     }
 
-    fn refresh(&self) {
+    pub fn hang(&mut self, original: Image) -> Result<bool> {
+        let item = Item::new(Window::new()?, original);
+        if cancelled() {
+            return Ok(false);
+        }
+        let b = &mut self.board;
+        let previous = (b.rack, b.dpi, b.page, b.hidden);
+        if b.rack.is_none() {
+            let monitor = unsafe { MonitorFromRect(&item.free, MONITOR_DEFAULTTONEAREST) };
+            let work = work_area(monitor)?;
+            b.dpi = rack_dpi(monitor);
+            b.rack = Some(strip(work, b.dpi));
+        }
+        b.hang(item);
+        self.refresh();
+        let aborted = cancelled();
+        if !aborted
+            && self.board.visible_rack().is_some()
+            && unsafe { IsWindowVisible(self.rack.0) }.as_bool()
+        {
+            return Ok(true);
+        }
+        let b = &mut self.board;
+        b.remove(b.count - 1);
+        (b.rack, b.dpi, b.page, b.hidden) = previous;
+        self.refresh();
+        if aborted {
+            Ok(false)
+        } else {
+            Err(E_FAIL.into())
+        }
+    }
+
+    fn next_frame(&mut self) {
+        if !self.motion.active() {
+            self.clock = None;
+            return;
+        }
+        if self.clock.is_none()
+            && let Some(r) = self.board.visible_rack()
+        {
+            self.generation = self.generation.wrapping_add(1);
+            let monitor = unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) };
+            self.clock = clock::start(self.rack.0, monitor, self.generation).ok();
+        }
+        if self
+            .clock
+            .as_ref()
+            .is_none_or(|tx| tx.try_send(()).is_err())
+        {
+            self.clock = None;
+            self.motion.settle();
+        }
+    }
+
+    fn refresh(&mut self) {
+        let mut enabled = windows::core::BOOL::default();
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some((&raw mut enabled).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+            self.motion
+                .sync(&self.board, enabled.as_bool(), Instant::now());
+        }
+        if self.clock.is_none() || !self.motion.active() {
+            self.next_frame();
+        }
         for (i, item) in self.board.items.iter().enumerate() {
+            let _ = item
+                .window
+                .appearance(item.opacity, self.board.through && i >= self.board.count);
             if self.board.hidden || i < self.board.count {
                 item.window.hide();
             } else {
                 let _ = item.window.show(item.free);
             }
         }
-        if let Some(r) = self.board.visible_rack() {
-            let _ = self.rack.show(r);
-        } else {
-            self.rack.hide();
+        self.present();
+        if self.board.visible_rack().is_some() {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.rack.0,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
         }
+    }
+
+    fn present(&mut self) {
+        if let Some(bounds) = self.board.visible_rack() {
+            if paint::Surface::present(
+                &mut self.surface,
+                self.rack.0,
+                bounds,
+                &self.board,
+                &self.motion,
+                self.dark,
+            )
+            .is_ok()
+            {
+                return;
+            }
+            self.surface = None;
+            self.clock = None;
+            self.motion.settle();
+            self.board.rack = None;
+        }
+        self.rack.hide();
     }
 
     fn stop(&mut self) {
         if self.drag.take().is_some() {
-            unsafe {
-                let _ = KillTimer(Some(self.rack.0), 1);
-            }
             self.refresh();
         }
     }
 
-    // An inactive window cannot capture the mouse reliably outside its bounds.
-    // Sample only for the duration of a pressed drag, including outside the app.
-    fn tick(&mut self) {
+    fn drag_to(&mut self, p: POINT, down: bool) {
         let Some(d) = &mut self.drag else {
             return;
         };
-        let mut p = POINT::default();
-        if unsafe { GetCursorPos(&mut p) }.is_err() {
-            self.stop();
-            return;
-        }
-        let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
         if p == d.last && down {
             return;
         }
         let dx = p.x - d.start.x;
         let dy = p.y - d.start.y;
         if dx.abs() + dy.abs() >= 4 {
+            if p != d.last {
+                d.vx = 0.6 * d.vx + 0.4 * (p.x - d.last.x) as f64 / self.board.scale();
+            }
             let target = self.board.target(d.index, d.start, p);
             if down {
                 let window = &self.board.items[d.index].window;
-                if let Some(slot) = self.board.slot(p) {
+                if self.board.slot(p).is_some() {
                     let r = self.board.rack.unwrap();
-                    let width = self.board.slot_width(r);
-                    let left = (r.left + slot as i32 * width).min(r.right - width);
-                    let _ = window.show(rect(left, r.top, width, size(r).1));
+                    let width = (118. * self.board.scale()) as i32;
+                    let height = (76. * self.board.scale()) as i32;
+                    let left = (p.x - width / 2).clamp(r.left, (r.right - width).max(r.left));
+                    let _ = window.show(rect(left, p.y - height / 2, width, height));
                 } else {
                     let _ = window.show(target);
                 }
                 d.last = p;
             } else {
+                if self.board.slot(p).is_some() {
+                    self.motion.drop_velocity =
+                        Some((self.board.items[d.index].id, d.vx.clamp(-15., 15.)));
+                }
                 self.board.place(d.index, p, target);
             }
         }
@@ -237,54 +453,66 @@ impl Pins {
     pub fn handle(&mut self, msg: &MSG, selecting: bool) -> bool {
         let rack = msg.hwnd == self.rack.0;
         let index = if rack {
-            self.board.slot(msg.pt).filter(|i| *i < self.board.count)
+            self.motion.frame.hit(&self.board, msg.pt)
         } else {
             self.board.items.iter().position(|p| p.window.0 == msg.hwnd)
         };
         if !rack && index.is_none() {
             if self.drag.is_some()
-                && (selecting || msg.message == WM_HOTKEY || msg.message == TRAY_EVENT)
+                && (selecting || matches!(msg.message, WM_HOTKEY | TRAY_EVENT | WAKE))
             {
                 self.stop();
             }
             return false;
         }
-        if msg.message == WM_PAINT {
+        if msg.message == WM_PAINT && rack {
+            unsafe {
+                let _ = ValidateRect(Some(self.rack.0), None);
+            }
+        } else if msg.message == WM_PAINT {
             unsafe {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(msg.hwnd, &mut ps);
                 let mut client = RECT::default();
-                if GetClientRect(msg.hwnd, &mut client).is_ok() {
-                    if rack {
-                        paint::rack(dc, &self.board, client);
-                    } else if let Some(i) = index {
-                        let item = &self.board.items[i];
-                        let preview = self
-                            .drag
-                            .as_ref()
-                            .is_some_and(|d| d.index == i && self.board.slot(d.last).is_some());
-                        paint::image(
-                            dc,
-                            if preview { &item.thumb } else { &item.original },
-                            client,
-                        );
-                    }
+                if GetClientRect(msg.hwnd, &mut client).is_ok()
+                    && let Some(i) = index
+                {
+                    let item = &self.board.items[i];
+                    let preview = self
+                        .drag
+                        .as_ref()
+                        .is_some_and(|d| d.index == i && self.board.slot(d.last).is_some());
+                    paint::image(
+                        dc,
+                        if preview { &item.thumb } else { &item.original },
+                        client,
+                    );
                 }
                 let _ = EndPaint(msg.hwnd, &ps);
             }
+        } else if msg.message == clock::FRAME && rack {
+            if self.clock.is_some() && msg.wParam.0 == self.generation {
+                self.motion.advance(Instant::now());
+                self.next_frame();
+                self.present();
+            }
         } else if msg.message == SCREEN_CHANGED && rack {
             self.stop();
-            if let Ok(work) = screen() {
-                if self.board.rack.is_some() {
-                    self.board.rack = Some(strip(work));
-                }
-                for item in &mut self.board.items {
-                    if unsafe { MonitorFromRect(&item.free, MONITOR_DEFAULTTONULL) }.is_invalid() {
-                        let (w, h) = size(item.free);
-                        item.free = rect(work.left, work.top, w, h);
-                    }
-                }
-                self.refresh();
+            self.clock = None;
+            self.dark = dark_theme();
+            if let Some(r) = self.board.rack {
+                self.board.dpi = rack_dpi(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) });
+            }
+            self.board.reflow(|r| unsafe {
+                work_area(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST)).ok()
+            });
+            self.refresh();
+        } else if msg.message == WM_INPUT && rack {
+            if self.drag.is_some() {
+                self.drag_to(msg.pt, !released(msg));
+            }
+            unsafe {
+                DefWindowProcW(msg.hwnd, msg.message, msg.wParam, msg.lParam);
             }
         } else if !selecting {
             match msg.message {
@@ -293,16 +521,44 @@ impl Pins {
                     match msg.wParam.0 as i32 {
                         RACK => {
                             if self.board.rack.take().is_none() || self.board.hidden {
-                                self.board.rack = screen().ok().map(strip);
+                                self.board.rack = screen(&mut self.board).ok();
                                 self.board.hidden = false;
                             }
                         }
                         HIDE => self.board.hidden = !self.board.hidden,
+                        THROUGH => self.board.toggle_through(self.through_registered),
+                        UNDO => {
+                            let count = self.board.count;
+                            if self.board.undo(Window::new).is_err() {
+                                alert(None, w!("恢复贴图失败，请重试。"));
+                            } else if self.board.count > count && self.board.rack.is_none() {
+                                self.board.rack = screen(&mut self.board).ok();
+                            }
+                        }
                         _ => {}
                     }
                     self.refresh();
                 }
-                WM_TIMER | WM_LBUTTONUP => self.tick(),
+                WM_MOUSEWHEEL if rack && self.drag.is_none() => {
+                    self.wheel += i32::from((msg.wParam.0 >> 16) as i16);
+                    let pages = self.wheel / WHEEL_DELTA as i32;
+                    self.wheel %= WHEEL_DELTA as i32;
+                    if pages != 0 && self.board.turn(-pages) {
+                        self.refresh();
+                    }
+                }
+                WM_LBUTTONDOWN | WM_RBUTTONUP
+                    if rack && self.drag.is_none() && msg.wParam.0 & 4 != 0 =>
+                {
+                    if self
+                        .board
+                        .turn(if msg.message == WM_LBUTTONDOWN { 1 } else { -1 })
+                    {
+                        self.refresh();
+                    }
+                }
+                WM_LBUTTONUP => self.drag_to(msg.pt, false),
+                WM_MOUSEMOVE if self.drag.is_some() => self.drag_to(msg.pt, msg.wParam.0 & 1 != 0),
                 CLOSE if rack => {
                     self.stop();
                     self.board.rack = None;
@@ -323,17 +579,18 @@ impl Pins {
         let item = &mut self.board.items[i];
         match msg.message {
             WM_LBUTTONDOWN => {
-                if unsafe { SetTimer(Some(self.rack.0), 1, 16, None) } != 0 {
+                if drag_events(Some(self.rack.0)).is_ok() {
                     self.drag = Some(Drag {
                         index: i,
                         start: msg.pt,
                         last: msg.pt,
+                        vx: 0.,
                     });
                 }
             }
             WM_MOUSEWHEEL if i >= self.board.count => {
-                let delta = (msg.wParam.0 >> 16) as i16;
-                item.scale(msg.pt, i32::from(delta.signum()) * 10);
+                item.wheel(msg.pt, msg.wParam);
+                let _ = item.window.appearance(item.opacity, self.board.through);
                 let _ = item.window.show(item.free);
             }
             WM_RBUTTONUP => {
@@ -342,12 +599,42 @@ impl Pins {
                 }
             }
             WM_MBUTTONUP | CLOSE => {
-                self.board.remove(i);
+                self.board.close(i);
                 self.refresh();
             }
             _ => {}
         }
     }
+}
+
+#[test]
+#[ignore]
+fn measure_wakes() -> Result<()> {
+    Pins::register()?;
+    let rack = Window::new()?;
+    unsafe {
+        let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTONEAREST);
+        let clock = clock::start(rack.0, monitor, 1)?;
+        let mut msg = MSG::default();
+        let mut prev = Instant::now();
+        let mut samples = vec![];
+        for _ in 0..90 {
+            clock.try_send(()).unwrap();
+            assert!(GetMessageW(&mut msg, Some(rack.0), clock::FRAME, clock::FRAME).0 > 0);
+            let now = Instant::now();
+            samples.push((now - prev).as_micros());
+            prev = now;
+        }
+        drop(clock);
+        samples.sort();
+        println!(
+            "frame wake n=90 mean {}us p50 {}us p95 {}us",
+            samples.iter().sum::<u128>() / 90,
+            samples[45],
+            samples[85]
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -371,7 +658,17 @@ fn closing_and_dropping_release_hidden_windows() -> Result<()> {
             GetWindowLongW(first, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0,
             0
         );
-        drop(board.remove(0));
+        board.items[0].window.appearance(50, true)?;
+        assert_ne!(
+            GetWindowLongW(first, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0,
+            0
+        );
+        board.items[0].window.appearance(100, false)?;
+        assert_eq!(
+            GetWindowLongW(first, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0,
+            0
+        );
+        board.close(0);
         assert!(!IsWindow(Some(first)).as_bool());
         assert!(IsWindow(Some(second)).as_bool());
         drop(board);
