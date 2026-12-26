@@ -55,7 +55,7 @@ cargo fetch --locked
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1 -Variant base
 ```
 
-使用 `x86_64-pc-windows-gnu` 和 Rust 1.100.1，`upchirp.exe` 的大小如下。换用其他工具链或版本，结果会不同。
+下面是上一版（提交 `636819b`）的实测大小，当前版本还没有重新测量。构建时使用 `x86_64-pc-windows-gnu` 和 Rust 1.100.1，换用其他工具链或版本，结果会不同。
 
 | 组合 | 大小 |
 |---|---:|
