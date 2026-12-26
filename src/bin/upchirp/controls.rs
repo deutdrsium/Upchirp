@@ -1,81 +1,18 @@
 use super::*;
-use view::ui::{self, Phase, Style, Theme};
-use windows::Win32::System::Registry::*;
+use view::ui::{self, Phase};
 
 pub const CLOCK: usize = 22;
 
-fn style_path() -> Option<std::path::PathBuf> {
+pub fn style_path() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")?;
     let root = std::path::PathBuf::from(base);
     root.is_absolute()
         .then(|| root.join("Upchirp").join("selection_style"))
 }
-fn parse(text: &str) -> Style {
-    if text.trim() == "selection_style=plain" {
-        Style::Plain
-    } else {
-        Style::Glow
-    }
-}
-pub fn load() -> Style {
-    style_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map_or(Style::Glow, |s| parse(&s))
-}
-pub fn save(style: Style) -> std::io::Result<()> {
-    let path = style_path().ok_or(std::io::ErrorKind::NotFound)?;
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    std::fs::write(
-        path,
-        match style {
-            Style::Glow => "selection_style=glow",
-            Style::Plain => "selection_style=plain",
-        },
-    )
-}
 
-fn theme() -> Theme {
-    let mut light = 1u32;
-    let mut size = 4;
-    let result = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            w!("AppsUseLightTheme"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some((&mut light as *mut u32).cast()),
-            Some(&mut size),
-        )
-    };
-    if result == ERROR_SUCCESS && light == 0 {
-        Theme::Dark
-    } else {
-        Theme::Light
-    }
-}
-fn animations() -> bool {
-    let mut enabled = 0u32;
-    unsafe {
-        SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            Some((&mut enabled as *mut u32).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-        .is_ok()
-            && enabled != 0
-    }
-}
-
+#[cfg(test)]
 pub fn available(a: &Action) -> bool {
-    match a {
-        Action::Number => false,
-        Action::Pin | Action::Hang => cfg!(feature = "pin"),
-        Action::Ocr => cfg!(feature = "ocr"),
-        Action::Save | Action::Cancel | Action::Copy => true,
-        _ => cfg!(feature = "annotate"),
-    }
+    Preferences::default().allows(a)
 }
 
 pub fn on_panel(layout: &ui::Layout, p: POINT) -> bool {
@@ -87,9 +24,9 @@ pub fn on_panel(layout: &ui::Layout, p: POINT) -> bool {
 }
 
 impl Shot {
-    pub fn system_style(&mut self, hwnd: HWND) {
-        self.view.ui.theme = theme();
-        self.motion = animations();
+    pub fn system_style(&mut self, hwnd: HWND, prefs: &Preferences) {
+        self.view.ui.theme = settings::theme(prefs.theme);
+        self.motion = prefs.animation && settings::motion();
         if !self.motion && self.settling.is_some() {
             self.phase(hwnd, Phase::Settled);
         }
@@ -152,9 +89,6 @@ impl Shot {
 
 #[test]
 fn preferences_and_available_actions() {
-    assert_eq!(parse(""), Style::Glow);
-    assert_eq!(parse("selection_style=plain\r\n"), Style::Plain);
-    assert_eq!(parse("selection_style=plain\nother=1"), Style::Glow);
     for a in ui::ACTIONS {
         assert_eq!(
             available(&a),

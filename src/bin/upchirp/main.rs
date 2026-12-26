@@ -16,12 +16,16 @@ mod view;
 mod win_mouse;
 
 use output::Image;
+use settings::preferences::Preferences;
 use std::{
     cell::Cell,
     time::{Duration, Instant},
 };
 use upchirp::{Capture, Method, Monitor, monitors};
-use view::ui::{Action, Phase, Style};
+#[cfg(test)]
+use view::ui::Style;
+use view::ui::settings::{Action as Setting, Feature};
+use view::ui::{Action, Phase};
 use windows::{
     Win32::{
         Foundation::*,
@@ -57,7 +61,6 @@ const REDRAW: u32 = WM_APP + 3;
 const LOST: u32 = WM_APP + 4;
 const TRAY_EVENT: u32 = WM_APP + 5;
 const SETTINGS: u32 = WM_APP + 9;
-const HOTKEY: i32 = 1;
 
 fn dimensions(b: RECT) -> Result<(usize, usize)> {
     let w = b.right.checked_sub(b.left).ok_or(E_INVALIDARG)?;
@@ -116,7 +119,7 @@ impl Shot {
         action: Action,
         send: impl FnOnce(Action, Image) -> Result<T>,
     ) -> Result<T> {
-        if !controls::available(&action)
+        if !self.view.ui.available.contains(&action)
             || !matches!(
                 action,
                 Action::Copy | Action::Save | Action::Pin | Action::Ocr | Action::Hang
@@ -135,7 +138,7 @@ impl Shot {
             Ok(())
         })
     }
-    fn freeze(hwnd: HWND, style: Style) -> Result<Self> {
+    fn freeze(hwnd: HWND, prefs: &Preferences) -> Result<Self> {
         let monitors = monitors()?;
         let bounds = desktop(&monitors)?;
         let mut frames = Vec::new();
@@ -166,8 +169,8 @@ impl Shot {
             )?;
         }
         let mut view = view::View::new(hwnd, bounds, &screens)?;
-        view.ui.style = style;
-        view.ui.available.retain(controls::available);
+        view.ui.style = prefs.style;
+        view.ui.available.retain(|a| prefs.allows(a));
         #[cfg(feature = "annotate")]
         view.ui.disabled.push(Action::Undo);
         Ok(Self {
@@ -185,7 +188,7 @@ impl Shot {
             selected: None,
         })
     }
-    fn show(&mut self, hwnd: HWND) -> Result<()> {
+    fn show(&mut self, hwnd: HWND, prefs: &Preferences) -> Result<()> {
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
@@ -197,7 +200,7 @@ impl Shot {
                 return Err(E_FAIL.into());
             }
         }
-        self.system_style(hwnd);
+        self.system_style(hwnd, prefs);
         if win_mouse::pending() {
             win_mouse::apply(self, hwnd);
         }
@@ -323,7 +326,7 @@ fn window() -> Result<HWND> {
     }
 }
 
-fn tray(hwnd: HWND, key: Option<VIRTUAL_KEY>) -> Result<NOTIFYICONDATAW> {
+fn tray(hwnd: HWND, key: Option<String>, op: NOTIFY_ICON_MESSAGE) -> Result<NOTIFYICONDATAW> {
     unsafe {
         let mut icon = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -334,70 +337,12 @@ fn tray(hwnd: HWND, key: Option<VIRTUAL_KEY>) -> Result<NOTIFYICONDATAW> {
             hIcon: LoadIconW(None, IDI_APPLICATION)?,
             ..Default::default()
         };
-        let tip = match key {
-            Some(VK_F8) => "Upchirp  Ctrl+Shift+F8",
-            Some(_) => "Upchirp  Ctrl+Shift+F9",
-            None => "Upchirp",
-        };
+        let tip = key.map_or_else(|| "Upchirp".to_owned(), |k| format!("Upchirp  {k}"));
         for (c, v) in icon.szTip.iter_mut().zip(tip.encode_utf16()) {
             *c = v;
         }
-        Shell_NotifyIconW(NIM_ADD, &icon).ok()?;
+        Shell_NotifyIconW(op, &icon).ok()?;
         Ok(icon)
-    }
-}
-
-fn exit_menu(hwnd: HWND, style: &mut Style) -> Result<bool> {
-    unsafe {
-        let mut p = POINT::default();
-        GetCursorPos(&mut p)?;
-        let menu = CreatePopupMenu()?;
-        let result = (|| {
-            for (id, value, label) in [
-                (2, Style::Glow, w!("发光选框 (&G)")),
-                (3, Style::Plain, w!("简洁选框 (&P)")),
-            ] {
-                AppendMenuW(
-                    menu,
-                    if *style == value {
-                        MF_CHECKED
-                    } else {
-                        MF_STRING
-                    },
-                    id,
-                    label,
-                )?;
-            }
-            AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-            AppendMenuW(menu, MF_STRING, 1, w!("退出"))?;
-            let _ = SetForegroundWindow(hwnd);
-            let choice = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                p.x,
-                p.y,
-                None,
-                hwnd,
-                None,
-            )
-            .0;
-            if matches!(choice, 2 | 3) {
-                let next = if choice == 2 {
-                    Style::Glow
-                } else {
-                    Style::Plain
-                };
-                if controls::save(next).is_ok() {
-                    *style = next;
-                } else {
-                    alert(None, w!("选框设置保存失败。"));
-                }
-            }
-            Ok(choice == 1)
-        })();
-        let _ = DestroyMenu(menu);
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        result
     }
 }
 
@@ -420,22 +365,12 @@ fn pending(hwnd: HWND, shot: &mut Option<Shot>, icon: &NOTIFYICONDATAW) -> Resul
     Ok(())
 }
 
-fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
+fn events(hwnd: HWND, icon: &mut NOTIFYICONDATAW, host: &mut settings::Host) -> Result<()> {
     #[cfg(feature = "pin")]
     let mut pins = pin::Pins::new()?;
-    let _hooks = if std::env::args_os().any(|a| a == "--no-win-mouse") {
-        None
-    } else {
-        let hooks = win_mouse::Hooks::install(hwnd);
-        if hooks.is_none() {
-            alert(
-                None,
-                w!("Win + 鼠标左键注册失败。请用托盘图标或已注册的键盘快捷键截图。"),
-            );
-        }
-        hooks
-    };
-    let mut style = controls::load();
+    #[cfg(feature = "pin")]
+    pins.configure(&host.prefs);
+    let mut intent = Feature::Capture;
     let mut shot = None;
     let mut last = None;
     let mut msg = MSG::default();
@@ -456,6 +391,65 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
             }
         }
         pending(hwnd, &mut shot, icon)?;
+        #[cfg(feature = "pin")]
+        let down = pins.down();
+        #[cfg(not(feature = "pin"))]
+        let down = false;
+        let mut requested = None;
+        if host.accepts(&msg) {
+            let (action, key) = match host.handle(&msg) {
+                Ok(Some(v)) => v,
+                Ok(None) => continue,
+                Err(_) => {
+                    alert(None, w!("设置窗口操作失败。"));
+                    continue;
+                }
+            };
+            if shot.is_some() || win_mouse::pending() {
+                continue;
+            }
+            match action {
+                Setting::Exit => break,
+                Setting::Settings => {
+                    if host.open(msg.pt, &host.state(down)).is_err() {
+                        alert(None, w!("设置窗口无法打开。"));
+                    }
+                    continue;
+                }
+                Setting::Run(f) => {
+                    requested = Some(f);
+                    msg.hwnd = hwnd;
+                    msg.message = WAKE;
+                }
+                _ => {
+                    #[cfg(feature = "pin")]
+                    if let Setting::Toggle(f) = action
+                        && pins.occupied(f)
+                    {
+                        alert(host.owner(), w!("请先取下绳上图片或关闭现有贴图。"));
+                        continue;
+                    }
+                    let conflict = match host.change(hwnd, action, key) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            alert(host.owner(), w!("无法应用设置，已保留原值。"));
+                            None
+                        }
+                    };
+                    #[cfg(feature = "pin")]
+                    pins.configure(&host.prefs);
+                    if let Ok(updated) = tray(hwnd, host.capture_label(), NIM_MODIFY) {
+                        *icon = updated;
+                    }
+                    let mut state = host.state(down);
+                    state.conflict = conflict;
+                    if host.update(&state).is_err() {
+                        alert(None, w!("无法更新设置窗口。"));
+                    }
+                    continue;
+                }
+            }
+        }
         if win_mouse::pending()
             && msg.hwnd == hwnd
             && matches!(msg.message, WM_KEYDOWN | WM_LBUTTONDOWN)
@@ -466,7 +460,7 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
             continue;
         }
         #[cfg(feature = "ocr")]
-        if ocr::handle(hwnd, &mut shot, &mut last, &msg) {
+        if host.prefs.enabled(Feature::Ocr) && ocr::handle(hwnd, &mut shot, &mut last, &msg) {
             continue;
         }
         #[cfg(feature = "pin")]
@@ -480,18 +474,37 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
             continue;
         }
         let m = msg.message;
-        if m == TRAY_EVENT && msg.lParam.0 as u32 == WM_RBUTTONUP && exit_menu(hwnd, &mut style)? {
-            break;
+        if m == TRAY_EVENT && msg.lParam.0 as u32 == WM_RBUTTONUP && shot.is_none() {
+            if host.menu(msg.pt, &host.state(down)).is_err() {
+                alert(None, w!("无法打开托盘菜单。"));
+            }
+            continue;
         }
-        let regular = m == WM_HOTKEY || (m == TRAY_EVENT && msg.lParam.0 as u32 == WM_LBUTTONUP);
+        if m == WM_HOTKEY {
+            requested = host.registered(&msg);
+        }
+        if m == TRAY_EVENT && msg.lParam.0 as u32 == WM_LBUTTONUP {
+            requested = Some(Feature::Capture);
+        }
+        requested = requested.filter(|&f| host.prefs.enabled(f));
+        if requested == Some(Feature::Rope) {
+            #[cfg(feature = "pin")]
+            if shot.is_none() && pins.toggle().is_err() {
+                alert(None, w!("无法切换挂绳。"));
+            }
+            continue;
+        }
         if shot.is_none()
-            && ((m == WAKE && win_mouse::pending()) || (regular && win_mouse::reserve()))
+            && ((m == WAKE && win_mouse::pending())
+                || (requested.is_some() && win_mouse::reserve()))
         {
-            match Shot::freeze(hwnd, style).and_then(|mut s| {
+            host.dismiss();
+            intent = requested.unwrap_or(Feature::Capture);
+            match Shot::freeze(hwnd, &host.prefs).and_then(|mut s| {
                 if win_mouse::aborted() || cancelled() {
                     return Err(E_ABORT.into());
                 }
-                s.show(hwnd)?;
+                s.show(hwnd, &host.prefs)?;
                 Ok(s)
             }) {
                 Ok(s) => shot = Some(s),
@@ -510,7 +523,7 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
             match m {
                 WM_TIMER if msg.wParam.0 == controls::CLOCK => dirty = s.tick(hwnd, Instant::now()),
                 SETTINGS => {
-                    s.system_style(hwnd);
+                    s.system_style(hwnd, &host.prefs);
                     dirty = true;
                 }
                 WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP if !win_mouse::pending() => {
@@ -551,7 +564,8 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
             continue;
         }
         #[cfg(feature = "annotate")]
-        if let Some(s) = shot.as_mut()
+        if host.prefs.enabled(Feature::Annotate)
+            && let Some(s) = shot.as_mut()
             && s.drag.is_none()
         {
             match annotate::handle(s, &msg, clicked) {
@@ -616,7 +630,9 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
                         VK_C if ctrl => Some(Action::Copy),
                         VK_S if ctrl => Some(Action::Save),
                         #[cfg(feature = "pin")]
-                        VK_P if !ctrl && !shift => Some(Action::Pin),
+                        VK_P if !ctrl && !shift && host.prefs.enabled(Feature::Pin) => {
+                            Some(Action::Pin)
+                        }
                         _ => None,
                     });
                     if !repeat
@@ -633,7 +649,9 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
                             Action::Pin => pins.add(image),
                             #[cfg(feature = "pin")]
                             Action::Hang => pins.hang(image),
-                            Action::Save => output::save(hwnd, image),
+                            Action::Save => {
+                                output::save(hwnd, image, host.prefs.directory.as_deref())
+                            }
                             Action::Copy => output::copy(hwnd, &image).map(|_| true),
                             _ => Err(E_INVALIDARG.into()),
                         });
@@ -678,6 +696,30 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
             if (dirty || before != s.selected) && s.redraw().is_err() {
                 cancel(hwnd, &mut shot);
                 alert(None, w!("显示失败，请重新截图。"));
+            } else if s.drag.is_none() && s.selected.is_some() && intent != Feature::Capture {
+                match std::mem::replace(&mut intent, Feature::Capture) {
+                    #[cfg(feature = "ocr")]
+                    Feature::Ocr => ocr::open(hwnd, s),
+                    #[cfg(feature = "pin")]
+                    Feature::Pin => {
+                        let result = s.deliver(Action::Pin, |_, image| pins.add(image));
+                        if complete(hwnd, &mut shot, &mut last, result).is_err() {
+                            alert(Some(hwnd), w!("贴图失败，选区已保留。"));
+                        }
+                    }
+                    #[cfg(feature = "annotate")]
+                    Feature::Annotate => {
+                        let event = MSG {
+                            hwnd,
+                            message: WM_LBUTTONUP,
+                            ..Default::default()
+                        };
+                        if annotate::handle(s, &event, Some(Action::Rectangle)).is_err() {
+                            alert(Some(hwnd), w!("无法启用标注。"));
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         unsafe {
@@ -692,32 +734,33 @@ fn run() -> Result<()> {
     monitors()?;
     let hwnd = window()?;
     unsafe {
-        let key = [VK_F8, VK_F9].into_iter().find(|k| {
-            RegisterHotKey(
-                Some(hwnd),
-                HOTKEY,
-                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-                k.0 as u32,
-            )
-            .is_ok()
-        });
-        let result = tray(hwnd, key).and_then(|icon| {
-            if key.is_none() {
-                alert(None, w!("快捷键注册失败。请左键单击托盘图标截图。"));
-            }
-            let result = events(hwnd, &icon);
+        let disabled = std::env::args_os().any(|a| a == "--no-win-mouse");
+        let hooks = if disabled {
+            None
+        } else {
+            win_mouse::Hooks::install(hwnd)
+        };
+        if !disabled && hooks.is_none() {
+            alert(None, w!("Win + 鼠标左键注册失败。请使用托盘或快捷键。"));
+        }
+        let mut host = settings::Host::load(hwnd, hooks.is_some());
+        let key = host.capture_label();
+        if key.is_none() {
+            alert(None, w!("截屏快捷键注册失败，请使用托盘。"));
+        }
+        let result = tray(hwnd, key, NIM_ADD).and_then(|mut icon| {
+            let result = events(hwnd, &mut icon, &mut host);
             let _ = Shell_NotifyIconW(NIM_DELETE, &icon);
             result
         });
-        if key.is_some() {
-            let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
-        }
+        host.unregister(hwnd);
+        host.destroy();
+        drop(hooks);
         let _ = DestroyWindow(hwnd);
         result
     }
 }
 fn main() {
-    #[cfg(feature = "ocr")]
     let apartment = unsafe {
         use windows::Win32::System::WinRT::*;
         RoInitialize(RO_INIT_SINGLETHREADED)
@@ -725,7 +768,6 @@ fn main() {
     if run().is_err() {
         alert(None, w!("Upchirp 无法运行。"));
     }
-    #[cfg(feature = "ocr")]
     if apartment.is_ok() {
         unsafe { windows::Win32::System::WinRT::RoUninitialize() };
     }

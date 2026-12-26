@@ -97,7 +97,7 @@ fn monitor(m: HMONITOR) -> Result<(RECT, u32)> {
         Ok((info.rcWork, x))
     }
 }
-fn theme(preference: Option<Theme>) -> Theme {
+pub(super) fn theme(preference: Option<Theme>) -> Theme {
     preference.unwrap_or_else(|| {
         match UISettings::new().and_then(|ui| ui.GetColorValue(UIColorType::Background)) {
             Ok(c)
@@ -109,7 +109,7 @@ fn theme(preference: Option<Theme>) -> Theme {
         }
     })
 }
-fn motion() -> bool {
+pub(super) fn motion() -> bool {
     unsafe {
         let mut enabled = 0i32;
         SystemParametersInfoW(
@@ -125,10 +125,396 @@ fn motion() -> bool {
 
 #[derive(Default)]
 pub struct Host {
+    pub prefs: Preferences,
+    path: Option<std::path::PathBuf>,
+    keys: [Option<(i32, Hotkey)>; 5],
+    startup: bool,
+    mouse: bool,
     settings: Option<Window>,
     menu: Option<Window>,
 }
+const FEATURES: [Feature; 5] = [
+    Feature::Capture,
+    Feature::Ocr,
+    Feature::Pin,
+    Feature::Rope,
+    Feature::Annotate,
+];
+impl Preferences {
+    pub fn module(&self, f: Feature) -> Module {
+        let installed = match f {
+            Feature::Capture => return Module::On,
+            Feature::Ocr => cfg!(feature = "ocr"),
+            Feature::Pin | Feature::Rope => cfg!(feature = "pin"),
+            Feature::Annotate => cfg!(feature = "annotate"),
+        };
+        if !installed {
+            Module::NotInstalled
+        } else if self.modules[f as usize] == Some(false)
+            || (f == Feature::Rope && self.modules[Feature::Pin as usize] == Some(false))
+        {
+            Module::Off
+        } else {
+            Module::On
+        }
+    }
+    pub fn enabled(&self, f: Feature) -> bool {
+        self.module(f) == Module::On
+    }
+    pub fn allows(&self, a: &view::ui::Action) -> bool {
+        use view::ui::Action as A;
+        match a {
+            A::Pin => self.enabled(Feature::Pin),
+            A::Hang => self.enabled(Feature::Rope),
+            A::Ocr => self.enabled(Feature::Ocr),
+            A::Save | A::Copy | A::Cancel => true,
+            A::Number => false,
+            _ => self.enabled(Feature::Annotate),
+        }
+    }
+    fn wanted(&self, f: Feature) -> Option<Hotkey> {
+        self.shortcuts[f as usize].or_else(|| match f {
+            Feature::Capture => Hotkey::parse("Ctrl+Shift+F8"),
+            Feature::Rope => Hotkey::parse("Ctrl+Shift+F10"),
+            _ => None,
+        })
+    }
+}
+fn valid(key: Hotkey) -> bool {
+    key.label().is_some()
+        && (key.modifiers.0 != 0 || key.key == VK_SNAPSHOT)
+        && key.key != VK_F12
+        && !(key.modifiers == MOD_ALT && key.key == VK_F4)
+        && !(cfg!(feature = "pin")
+            && key.modifiers == MOD_CONTROL | MOD_SHIFT
+            && matches!(key.key, VK_F6 | VK_F7 | VK_F11))
+}
+fn choose(owner: Option<HWND>) -> Result<Option<std::path::PathBuf>> {
+    use windows::Win32::System::Com::*;
+    unsafe {
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dlg.SetOptions(
+            FOS_PICKFOLDERS
+                | FOS_FORCEFILESYSTEM
+                | FOS_PATHMUSTEXIST
+                | FOS_DONTADDTORECENT
+                | FOS_NOCHANGEDIR,
+        )?;
+        if let Err(e) = dlg.Show(owner) {
+            if e.code() == ERROR_CANCELLED.to_hresult() {
+                return Ok(None);
+            }
+            return Err(e);
+        }
+        let ptr = dlg.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = ptr.to_string();
+        CoTaskMemFree(Some(ptr.0.cast()));
+        Ok(Some(path.map_err(|_| E_FAIL)?.into()))
+    }
+}
+fn startup(change: Option<bool>) -> Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::System::Registry::*;
+    let path = std::env::current_exe().map_err(|_| E_FAIL)?;
+    let command: Vec<_> = std::iter::once(34u16)
+        .chain(path.as_os_str().encode_wide())
+        .chain([34, 0])
+        .collect();
+    let run = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let name = w!("Upchirp");
+    let mut value = [0u16; 1024];
+    let mut bytes = size_of_val(&value) as u32;
+    unsafe {
+        let result = RegGetValueW(
+            HKEY_CURRENT_USER,
+            run,
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            Some(value.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        );
+        if result != ERROR_FILE_NOT_FOUND {
+            result.ok()?;
+        }
+        let existing = (result == ERROR_SUCCESS).then(|| &value[..bytes as usize / 2]);
+        startup_change(change, existing, &command, |on| {
+            if on {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    run,
+                    name,
+                    REG_SZ.0,
+                    Some(command.as_ptr().cast()),
+                    (command.len() * 2) as u32,
+                )
+                .ok()
+            } else {
+                RegDeleteKeyValueW(HKEY_CURRENT_USER, run, name).ok()
+            }
+        })
+    }
+}
+fn startup_change(
+    change: Option<bool>,
+    existing: Option<&[u16]>,
+    command: &[u16],
+    write: impl FnOnce(bool) -> Result<()>,
+) -> Result<bool> {
+    let active = existing == Some(command);
+    let Some(next) = change else {
+        return Ok(active);
+    };
+    if existing.is_some() && !active {
+        return Err(E_ACCESSDENIED.into());
+    }
+    if next != active {
+        if next && command.len() > 260 {
+            return Err(E_INVALIDARG.into());
+        }
+        write(next)?;
+    }
+    Ok(next)
+}
+
+fn register(hwnd: HWND, id: i32, key: Option<Hotkey>) -> bool {
+    unsafe {
+        match key {
+            Some(k) => {
+                RegisterHotKey(Some(hwnd), id, k.modifiers | MOD_NOREPEAT, k.key.0 as u32).is_ok()
+            }
+            None => UnregisterHotKey(Some(hwnd), id).is_ok(),
+        }
+    }
+}
 impl Host {
+    pub fn load(hwnd: HWND, mouse: bool) -> Self {
+        let mut path = controls::style_path();
+        let prefs = match path.as_deref().map(Preferences::load).transpose() {
+            Ok(v) => v.unwrap_or_default(),
+            Err(_) => {
+                path = None;
+                alert(None, w!("偏好读取失败，本次使用默认设置。"));
+                Preferences::default()
+            }
+        };
+        let mut h = Self {
+            prefs,
+            path,
+            mouse,
+            startup: startup(None).unwrap_or(false),
+            ..Default::default()
+        };
+        h.bind(|id, k| register(hwnd, id, k));
+        h
+    }
+    pub fn dismiss(&mut self) {
+        for w in self.settings.iter_mut().chain(&mut self.menu) {
+            w.hide();
+        }
+    }
+    pub fn owner(&self) -> Option<HWND> {
+        self.settings.as_ref().map(|w| w.hwnd)
+    }
+    pub fn capture_label(&self) -> Option<String> {
+        self.keys[0]?.1.label()
+    }
+    pub fn registered(&self, msg: &MSG) -> Option<Feature> {
+        FEATURES.into_iter().find(|&f| {
+            self.prefs.enabled(f)
+                && self.keys[f as usize].is_some_and(|(id, k)| {
+                    msg.wParam.0 == id as usize
+                        && (msg.lParam.0 >> 16) as u16 == k.key.0
+                        && msg.lParam.0 as u32 & 15 == k.modifiers.0
+                })
+        })
+    }
+    fn bind(&mut self, mut set: impl FnMut(i32, Option<Hotkey>) -> bool) {
+        for (i, f) in FEATURES.into_iter().enumerate() {
+            if !self.prefs.enabled(f) {
+                if let Some((id, _)) = self.keys[i].take() {
+                    set(id, None);
+                }
+                continue;
+            }
+            if self.keys[i].is_some() {
+                continue;
+            }
+            let id = 100 + i as i32;
+            let Some(wanted) = self.prefs.wanted(f) else {
+                continue;
+            };
+            let fallback = match f {
+                Feature::Capture => &[VK_F8, VK_F9][..],
+                Feature::Rope => &[VK_F10][..],
+                _ => &[],
+            };
+            for k in std::iter::once(wanted).chain(fallback.iter().map(|&key| Hotkey {
+                key,
+                modifiers: MOD_CONTROL | MOD_SHIFT,
+            })) {
+                if valid(k) && set(id, Some(k)) {
+                    self.keys[i] = Some((id, k));
+                    break;
+                }
+            }
+        }
+    }
+    pub fn state(&self, rope_down: bool) -> State {
+        let p = &self.prefs;
+        let modules = FEATURES.map(|f| p.module(f));
+        let shortcuts = FEATURES.map(|f| {
+            let i = f as usize;
+            if modules[i] == Module::NotInstalled {
+                return Shortcut::default();
+            }
+            let active = self.keys[i].map(|(_, key)| key);
+            let wanted = p.wanted(f);
+            let label = active.and_then(Hotkey::label).unwrap_or_else(|| {
+                if modules[i] == Module::Off {
+                    "已关闭"
+                } else if wanted.is_some() {
+                    "未注册"
+                } else {
+                    "未设置"
+                }
+                .into()
+            });
+            let registration = match wanted
+                .filter(|k| Some(*k) != active && modules[i] == Module::On)
+                .and_then(Hotkey::label)
+            {
+                Some(wanted) => Registration::Fallback { wanted },
+                None => Registration::Active,
+            };
+            Shortcut {
+                active: label,
+                registration,
+            }
+        });
+        State {
+            modules,
+            shortcuts,
+            rope_down,
+            preference: p.theme,
+            animation: p.animation,
+            style: p.style,
+            startup: self.startup,
+            mouse: if self.mouse {
+                "Win + 鼠标左键".into()
+            } else {
+                String::new()
+            },
+            path: p
+                .directory
+                .as_ref()
+                .map_or_else(|| "系统默认".into(), |v| v.display().to_string()),
+            ..Default::default()
+        }
+    }
+    fn persist(&mut self, p: Preferences) -> Result<()> {
+        p.save(self.path.as_deref().ok_or(E_FAIL)?)
+            .map_err(|_| Error::from(E_FAIL))?;
+        self.prefs = p;
+        Ok(())
+    }
+    fn replace_key(
+        &mut self,
+        f: Feature,
+        key: Hotkey,
+        mut set: impl FnMut(i32, Option<Hotkey>) -> bool,
+    ) -> Result<bool> {
+        let i = f as usize;
+        if !self.prefs.enabled(f)
+            || !valid(key)
+            || FEATURES.into_iter().any(|other| {
+                other != f
+                    && self.prefs.module(other) != Module::NotInstalled
+                    && (self.prefs.wanted(other) == Some(key)
+                        || self.keys[other as usize].is_some_and(|(_, v)| v == key))
+            })
+        {
+            return Ok(false);
+        }
+        let mut p = self.prefs.clone();
+        p.shortcuts[i] = Some(key);
+        let old = self.keys[i];
+        if old.is_some_and(|(_, v)| v == key) {
+            self.persist(p)?;
+            return Ok(true);
+        }
+        let id = 100 + i as i32;
+        let id = if old.is_some_and(|(prev, _)| prev == id) {
+            id + 10
+        } else {
+            id
+        };
+        if !set(id, Some(key)) {
+            return Ok(false);
+        }
+        if let Err(err) = self.persist(p) {
+            set(id, None);
+            return Err(err);
+        }
+        self.keys[i] = Some((id, key));
+        if let Some((prev, _)) = old {
+            set(prev, None);
+        }
+        Ok(true)
+    }
+    pub fn change(
+        &mut self,
+        hwnd: HWND,
+        action: Action,
+        key: Option<Hotkey>,
+    ) -> Result<Option<Feature>> {
+        let mut p = self.prefs.clone();
+        match action {
+            Action::Toggle(f) if f != Feature::Capture && p.module(f) != Module::NotInstalled => {
+                if f == Feature::Rope && !p.enabled(Feature::Pin) {
+                    alert(self.owner(), w!("请先启用贴图。"));
+                    return Ok(None);
+                }
+                p.modules[f as usize] = Some(!p.enabled(f));
+            }
+            Action::SetTheme(t) => p.theme = t,
+            Action::SetStyle(s) => p.style = s,
+            Action::Animation => p.animation = !p.animation,
+            Action::Record(f) => {
+                if let Some(k) = key
+                    && !self.replace_key(f, k, |id, k| register(hwnd, id, k))?
+                {
+                    return Ok(Some(f));
+                }
+                return Ok(None);
+            }
+            Action::ChangePath => {
+                let Some(dir) = choose(self.owner())? else {
+                    return Ok(None);
+                };
+                p.directory = Some(dir);
+            }
+            Action::Startup => {
+                self.startup = startup(Some(!self.startup))?;
+                return Ok(None);
+            }
+            Action::Source => {
+                unsafe {
+                    MessageBoxW(
+                        self.owner(),
+                        w!("https://github.com/deutdrsium/Upchirp"),
+                        w!("Upchirp"),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
+                return Ok(None);
+            }
+            _ => return Ok(None),
+        }
+        self.persist(p)?;
+        self.bind(|id, k| register(hwnd, id, k));
+        Ok(None)
+    }
     pub fn open(&mut self, anchor: POINT, state: &State) -> Result<()> {
         if let Some(menu) = &mut self.menu {
             menu.hide();
@@ -169,6 +555,13 @@ impl Host {
             window.hide();
         }
         result
+    }
+    pub fn unregister(&mut self, hwnd: HWND) {
+        for slot in &mut self.keys {
+            if let Some((id, _)) = slot.take() {
+                register(hwnd, id, None);
+            }
+        }
     }
     pub fn destroy(&mut self) {
         *self = Self::default();
@@ -480,6 +873,11 @@ impl Window {
         self.stop();
         self.state.recording = None;
         self.state.conflict = None;
+        if let Action::Record(f) = action
+            && self.state.modules[f as usize] != Module::On
+        {
+            return Ok(None);
+        }
         match action {
             Action::Navigate(page) => self.state.page = page,
             Action::Record(f) => self.state.recording = Some(f),

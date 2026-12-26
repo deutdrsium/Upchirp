@@ -4,6 +4,105 @@ use Feature::*;
 use preferences::Preferences;
 use std::fs;
 
+#[test]
+fn effective_shortcuts_and_rollback() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("upchirp-keys-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("selection_style");
+    fs::write(&path, "selection_style=plain").unwrap();
+    let mut host = Host {
+        prefs: Preferences::load(&path).unwrap(),
+        mouse: true,
+        path: Some(path.clone()),
+        ..Default::default()
+    };
+    host.bind(|_, k| k.unwrap().key != VK_F8);
+    let s = host.state(false);
+    assert_eq!(s.mouse, "Win + 鼠标左键");
+    assert_eq!(s.style, Style::Plain);
+    assert_eq!(s.shortcuts[0].active, "Ctrl+Shift+F9");
+    assert!(
+        matches!(&s.shortcuts[0].registration,Registration::Fallback{wanted} if wanted=="Ctrl+Shift+F8")
+    );
+    host.mouse = false;
+    assert!(host.state(false).mouse.is_empty());
+    for name in ["F1", "F2", "F3", "F4", "Ctrl+F12"] {
+        assert!(!host.replace_key(Capture, Hotkey::parse(name).unwrap(), |_, _| panic!())?);
+    }
+    let key = Hotkey::parse("Ctrl+Alt+K").unwrap();
+    let old = host.keys[0];
+    assert!(!host.replace_key(Capture, key, |_, _| false)?);
+    assert_eq!(host.keys[0], old);
+    host.path = None;
+    let mut changes = Vec::new();
+    assert!(
+        host.replace_key(Capture, key, |id, k| {
+            changes.push((id, k));
+            true
+        })
+        .is_err()
+    );
+    assert_eq!(changes, [(110, Some(key)), (110, None)]);
+    assert_eq!(host.keys[0], old);
+    host.path = Some(path.clone());
+    changes.clear();
+    assert!(host.replace_key(Capture, key, |id, k| {
+        changes.push((id, k));
+        true
+    })?);
+    assert_eq!(changes, [(110, Some(key)), (100, None)]);
+    assert_eq!(Preferences::load(&path).unwrap(), host.prefs);
+    let mut msg = MSG {
+        message: WM_HOTKEY,
+        wParam: WPARAM(110),
+        lParam: LPARAM(((key.key.0 as isize) << 16) | key.modifiers.0 as isize),
+        ..Default::default()
+    };
+    assert_eq!(host.registered(&msg), Some(Capture));
+    msg.wParam = WPARAM(100);
+    assert_eq!(host.registered(&msg), None);
+    for f in [Ocr, Pin, Rope, Annotate] {
+        let i = f as usize;
+        if !host.prefs.enabled(f) {
+            assert!(host.state(false).shortcuts[i].active.is_empty());
+            continue;
+        }
+        host.prefs.shortcuts[i] = Hotkey::parse("Ctrl+Alt+Q");
+        host.bind(|_, _| true);
+        assert!(host.keys[i].is_some());
+        host.prefs.modules[i] = Some(false);
+        host.bind(|_, _| true);
+        assert_eq!(host.state(false).modules[i], Module::Off);
+        assert!(host.keys[i].is_none());
+        if f == Pin {
+            assert_eq!(host.state(false).modules[Rope as usize], Module::Off);
+        }
+        host.prefs.modules[i] = Some(true);
+        host.bind(|_, _| true);
+        assert!(host.keys[i].is_some());
+    }
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
+    Ok(())
+}
+#[test]
+fn startup_only_changes_own_entry_on_request() -> Result<()> {
+    let cmd = &[34, 65, 34, 0];
+    assert!(!startup_change(None, None, cmd, |_| panic!())?);
+    assert!(startup_change(None, Some(cmd), cmd, |_| panic!())?);
+    assert!(startup_change(Some(false), Some(&[66, 0]), cmd, |_| panic!()).is_err());
+    assert!(startup_change(Some(true), None, cmd, |_| Err(E_ACCESSDENIED.into())).is_err());
+    assert!(startup_change(Some(true), None, cmd, |on| {
+        assert!(on);
+        Ok(())
+    })?);
+    assert!(!startup_change(Some(false), Some(cmd), cmd, |on| {
+        assert!(!on);
+        Ok(())
+    })?);
+    Ok(())
+}
+
 fn actual() -> State {
     let mut state = State {
         modules: [
@@ -169,10 +268,18 @@ fn hidden_menu_uses_actual_rows_and_alpha() -> Result<()> {
         std::slice::from_raw_parts(s.bits.cast::<u8>(), (s.size.cx * s.size.cy * 4) as usize)
     };
     assert_eq!(&pixels[..4], &[0; 4]);
-    assert!(pixels.chunks_exact(4).any(|v| v[3] > 0 && v[3] < 255));
     assert!(
         pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|v| v[3] > 0 && v[3] < 255)
+    );
+    assert!(
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|v| v[..3].iter().all(|&c| c <= v[3]))
     );
     assert_eq!(w.activate(Settings)?, Some((Settings, None)));
@@ -257,7 +364,7 @@ fn fallback_png() -> Result<()> {
     let s = w.surface.as_ref().unwrap();
     let mut pixels =
         unsafe { std::slice::from_raw_parts(s.bits.cast::<u8>(), 530 * 268 * 4) }.to_vec();
-    for v in pixels.chunks_exact_mut(4) {
+    for v in pixels.as_chunks_mut::<4>().0 {
         v.swap(0, 2);
         v[3] = 255;
     }

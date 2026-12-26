@@ -10,7 +10,6 @@ use std::time::Instant;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::*;
 
-const RACK: i32 = 2;
 const HIDE: i32 = 3;
 const THROUGH: i32 = 4;
 const UNDO: i32 = 5;
@@ -190,19 +189,11 @@ impl Drop for Drag {
     }
 }
 
-fn dark_theme() -> bool {
-    unsafe {
-        !SHRegGetBoolUSValueW(
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            w!("AppsUseLightTheme"),
-            false,
-            true,
-        )
-        .as_bool()
-    }
-}
-
 pub(super) struct Pins {
+    enabled: bool,
+    rope: bool,
+    animation: bool,
+    theme: Option<view::ui::Theme>,
     surface: Option<paint::Surface>,
     dark: bool,
     motion: Motion,
@@ -232,43 +223,87 @@ impl Pins {
         }
     }
 
-    pub fn new() -> Result<Self> {
-        Self::register()?;
-        unsafe {
-            let rack = Window::new()?;
-            let mut through_registered = false;
-            for (id, key, warning) in [
-                (RACK, VK_F10, w!("晾衣架快捷键 Ctrl+Shift+F10 已被占用。")),
-                (HIDE, VK_F11, w!("贴图显隐快捷键 Ctrl+Shift+F11 已被占用。")),
-                (THROUGH, VK_F6, w!("Ctrl+Shift+F6 不可用，已禁用贴图穿透。")),
-                (UNDO, VK_F7, w!("撤销关闭快捷键 Ctrl+Shift+F7 不可用。")),
-            ] {
-                if RegisterHotKey(
-                    Some(rack.0),
-                    id,
-                    MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-                    key.0 as u32,
-                )
-                .is_err()
-                {
-                    alert(None, warning);
-                } else if id == THROUGH {
-                    through_registered = true;
+    pub fn configure(&mut self, p: &Preferences) {
+        let enabled = p.enabled(Feature::Pin);
+        if enabled != self.enabled {
+            self.enabled = enabled;
+            self.through_registered = false;
+            unsafe {
+                for (id, key, warning) in [
+                    (HIDE, VK_F11, w!("贴图显隐快捷键 Ctrl+Shift+F11 已被占用。")),
+                    (THROUGH, VK_F6, w!("Ctrl+Shift+F6 不可用，已禁用贴图穿透。")),
+                    (UNDO, VK_F7, w!("撤销关闭快捷键 Ctrl+Shift+F7 不可用。")),
+                ] {
+                    if !enabled {
+                        let _ = UnregisterHotKey(Some(self.rack.0), id);
+                        continue;
+                    }
+                    if RegisterHotKey(
+                        Some(self.rack.0),
+                        id,
+                        MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                        key.0 as u32,
+                    )
+                    .is_err()
+                    {
+                        alert(None, warning);
+                    } else if id == THROUGH {
+                        self.through_registered = true;
+                    }
                 }
             }
-            Ok(Self {
-                surface: None,
-                dark: dark_theme(),
-                motion: Motion::default(),
-                clock: None,
-                generation: 0,
-                wheel: 0,
-                through_registered,
-                rack,
-                board: Board::default(),
-                drag: None,
-            })
         }
+        self.rope = p.enabled(Feature::Rope);
+        if !self.rope {
+            self.board.rack = None;
+        }
+        self.theme = p.theme;
+        self.dark = settings::theme(self.theme) == view::ui::Theme::Dark;
+        self.animation = p.animation;
+        self.refresh();
+    }
+    pub fn occupied(&self, f: Feature) -> bool {
+        match f {
+            Feature::Pin => !self.board.items.is_empty(),
+            Feature::Rope => self.board.count > 0,
+            _ => false,
+        }
+    }
+    pub fn down(&self) -> bool {
+        self.board.visible_rack().is_some()
+    }
+    pub fn toggle(&mut self) -> Result<()> {
+        if self.rope {
+            self.stop();
+            if self.down() {
+                self.board.rack = None;
+            } else {
+                self.board.rack = Some(screen(&mut self.board)?);
+                self.board.hidden = false;
+            }
+            self.refresh();
+        }
+        Ok(())
+    }
+    pub fn new() -> Result<Self> {
+        Self::register()?;
+        let rack = Window::new()?;
+        Ok(Self {
+            enabled: false,
+            rope: false,
+            theme: None,
+            animation: false,
+            surface: None,
+            dark: false,
+            motion: Motion::default(),
+            clock: None,
+            generation: 0,
+            wheel: 0,
+            through_registered: false,
+            rack,
+            board: Board::default(),
+            drag: None,
+        })
     }
 
     pub fn add(&mut self, original: Image) -> Result<bool> {
@@ -343,17 +378,11 @@ impl Pins {
     }
 
     fn refresh(&mut self) {
-        let mut enabled = windows::core::BOOL::default();
-        unsafe {
-            let _ = SystemParametersInfoW(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                Some((&raw mut enabled).cast()),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            );
-            self.motion
-                .sync(&self.board, enabled.as_bool(), Instant::now());
-        }
+        self.motion.sync(
+            &self.board,
+            self.animation && settings::motion(),
+            Instant::now(),
+        );
         if self.clock.is_none() || !self.motion.active() {
             self.next_frame();
         }
@@ -508,7 +537,7 @@ impl Pins {
         } else if msg.message == SCREEN_CHANGED && rack {
             self.stop();
             self.clock = None;
-            self.dark = dark_theme();
+            self.dark = settings::theme(self.theme) == view::ui::Theme::Dark;
             if let Some(r) = self.board.rack {
                 self.board.dpi = rack_dpi(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) });
             }
@@ -523,17 +552,11 @@ impl Pins {
             unsafe {
                 DefWindowProcW(msg.hwnd, msg.message, msg.wParam, msg.lParam);
             }
-        } else if !selecting {
+        } else if !selecting && self.enabled {
             match msg.message {
                 WM_HOTKEY if rack => {
                     self.stop();
                     match msg.wParam.0 as i32 {
-                        RACK => {
-                            if self.board.rack.take().is_none() || self.board.hidden {
-                                self.board.rack = screen(&mut self.board).ok();
-                                self.board.hidden = false;
-                            }
-                        }
                         HIDE => self.board.hidden = !self.board.hidden,
                         THROUGH => self.board.toggle_through(self.through_registered),
                         UNDO => {
@@ -541,7 +564,11 @@ impl Pins {
                             if self.board.undo(Window::new).is_err() {
                                 alert(None, w!("恢复贴图失败，请重试。"));
                             } else if self.board.count > count && self.board.rack.is_none() {
-                                self.board.rack = screen(&mut self.board).ok();
+                                if self.rope {
+                                    self.board.rack = screen(&mut self.board).ok();
+                                } else {
+                                    self.board.count = 0;
+                                }
                             }
                         }
                         _ => {}
@@ -684,6 +711,10 @@ fn closing_and_dropping_release_hidden_windows() -> Result<()> {
         assert!(!IsWindow(Some(second)).as_bool());
     }
     let mut pins = Pins {
+        enabled: true,
+        rope: true,
+        theme: None,
+        animation: false,
         surface: None,
         dark: false,
         motion: Motion::default(),

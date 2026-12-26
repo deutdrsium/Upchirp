@@ -230,9 +230,10 @@ fn renders() -> Result<()> {
                     GdiFlush().ok()?;
                     let mut rgb = Vec::new();
                     for row in std::slice::from_raw_parts(bits.cast::<u8>(), 1060 * 4 * h as usize)
-                        .chunks_exact(1060 * 4)
+                        .as_chunks::<{ 1060 * 4 }>()
+                        .0
                     {
-                        for p in row[..w as usize * 4].chunks_exact(4) {
+                        for p in row[..w as usize * 4].as_chunks::<4>().0 {
                             rgb.extend([p[2], p[1], p[0]])
                         }
                     }

@@ -157,13 +157,17 @@ fn write_png(path: &Path, mut image: Image) -> std::io::Result<()> {
     result
 }
 
-pub fn save(hwnd: HWND, image: Image) -> Result<bool> {
+pub fn save(hwnd: HWND, image: Image, directory: Option<&Path>) -> Result<bool> {
+    let initial = directory.map(|p| windows::core::HSTRING::from(p.as_os_str()));
     let mut path = vec![0u16; 32768];
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
         lpstrFilter: w!("PNG (*.png)\0*.png\0"),
         lpstrDefExt: w!("png"),
+        lpstrInitialDir: initial
+            .as_ref()
+            .map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr())),
         lpstrFile: PWSTR(path.as_mut_ptr()),
         nMaxFile: path.len() as u32,
         Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
