@@ -180,6 +180,41 @@ fn absent_and_removed_sources_are_not_cached() -> Result<()> {
 }
 
 #[test]
+fn one_page_matches_unlabelled_rack() -> Result<()> {
+    let frame = RackFrame {
+        nodes: std::array::from_fn(|i| (i as f64 * 4., 34.)),
+        cards: vec![CardPose {
+            id: 1,
+            x: 192.,
+            y: 34.,
+            ..Default::default()
+        }],
+    };
+    let image = sample(1);
+    let mut rack = Rack::new(96, false)?;
+    let mut render = |page| {
+        offscreen(384, 204, |dc, client| {
+            rack.page = page;
+            rack.draw(dc, client, &frame, |_| Some(&image))?;
+            assert_eq!(
+                rack.indicator_bounds().is_some(),
+                page.is_some_and(|p| p.total > 1)
+            );
+            Ok(())
+        })
+    };
+    let original = render(None)?;
+    let page = Page {
+        current: 1,
+        total: 2,
+        rest_y: 34.,
+    };
+    assert!(original != render(Some(page))?);
+    assert!(original == render(Some(Page { total: 1, ..page }))?);
+    Ok(())
+}
+
+#[test]
 fn rack_offscreen() -> Result<()> {
     let nodes = std::array::from_fn(|i| {
         let x = i as f64 * 9. - 2.;

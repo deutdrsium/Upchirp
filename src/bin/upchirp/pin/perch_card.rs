@@ -2,8 +2,15 @@ use super::*;
 
 // CSS box-shadow uses sigma = blur / 2. Each blurred edge is the
 // difference of two Gaussian cumulative sums, shared across all cards.
-pub(super) fn shadow(t: &ID2D1RenderTarget, h: &Theme, dpi: f32) -> Result<ID2D1Bitmap> {
-    let sigma = h.blur * dpi / 192.;
+pub(super) fn shadow(
+    t: &ID2D1RenderTarget,
+    width: f32,
+    height: f32,
+    blur: f32,
+    rgba: u32,
+    dpi: f32,
+) -> Result<ID2D1Bitmap> {
+    let sigma = blur * dpi / 192.;
     let pad = (3. * sigma).round() as usize;
     let mut sum = vec![0.];
     for i in 0..=pad * 2 {
@@ -18,8 +25,8 @@ pub(super) fn shadow(t: &ID2D1RenderTarget, h: &Theme, dpi: f32) -> Result<ID2D1
             })
             .collect::<Vec<_>>()
     };
-    let (xs, ys) = (edge(h.width), edge(h.height));
-    let [r, g, b, a] = h.shadow.to_be_bytes();
+    let (xs, ys) = (edge(width), edge(height));
+    let [r, g, b, a] = rgba.to_be_bytes();
     let mut pixels = Vec::with_capacity(xs.len() * ys.len() * 4);
     for y in &ys {
         for x in &xs {

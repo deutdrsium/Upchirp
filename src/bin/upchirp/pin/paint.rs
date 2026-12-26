@@ -5,6 +5,13 @@ mod perch;
 use super::motion::{CardPose, Phase, RackFrame};
 pub(super) use perch::Rack;
 
+#[derive(Clone, Copy)]
+struct Page {
+    current: usize,
+    total: usize,
+    rest_y: f32,
+}
+
 pub(super) fn thumbnail(original: &Image) -> Image {
     let (w, h) = size(original.bounds);
     let ratio = (140.0 / w as f64).min(96.0 / h as f64).min(1.0);
