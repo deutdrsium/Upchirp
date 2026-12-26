@@ -11,6 +11,7 @@ mod selection;
 #[cfg(test)]
 mod tests;
 mod view;
+mod win_mouse;
 
 use output::Image;
 use std::{cell::Cell, time::Duration};
@@ -91,7 +92,7 @@ fn desktop(monitors: &[Monitor]) -> Result<RECT> {
 impl Shot {
     fn final_image(&self) -> Result<Image> {
         let bounds = self.selected.ok_or(E_INVALIDARG)?;
-        if self.drag.is_some() {
+        if self.drag.is_some() || win_mouse::pending() || win_mouse::aborted() {
             return Err(E_ABORT.into());
         }
         #[cfg(feature = "annotate")]
@@ -152,7 +153,7 @@ impl Shot {
             selected: None,
         })
     }
-    fn show(&self, hwnd: HWND) -> Result<()> {
+    fn show(&mut self, hwnd: HWND) -> Result<()> {
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
@@ -164,7 +165,10 @@ impl Shot {
                 return Err(E_FAIL.into());
             }
         }
-        self.view.draw(None)
+        if win_mouse::pending() {
+            win_mouse::apply(self);
+        }
+        self.view.draw(self.selected)
     }
 }
 
@@ -187,6 +191,7 @@ fn cancel(hwnd: HWND, shot: &mut Option<Shot>) {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
     *shot = None;
+    win_mouse::reset();
 }
 
 fn complete(
@@ -330,8 +335,15 @@ fn exit_menu(hwnd: HWND) -> Result<bool> {
 }
 
 fn pending(hwnd: HWND, shot: &mut Option<Shot>, icon: &NOTIFYICONDATAW) -> Result<()> {
-    if CANCEL.replace(false) {
+    if CANCEL.replace(false) || win_mouse::aborted() {
         cancel(hwnd, shot);
+    }
+    if win_mouse::mask_failed() {
+        alert(
+            None,
+            w!("系统阻止了 Win + 鼠标左键截图。请使用托盘或键盘快捷键。"),
+        );
+        win_mouse::reset();
     }
     if RESTORE_TRAY.replace(false) {
         unsafe {
@@ -344,17 +356,47 @@ fn pending(hwnd: HWND, shot: &mut Option<Shot>, icon: &NOTIFYICONDATAW) -> Resul
 fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
     #[cfg(feature = "pin")]
     let mut pins = pin::Pins::new()?;
+    let _hooks = if std::env::args_os().any(|a| a == "--no-win-mouse") {
+        None
+    } else {
+        let hooks = win_mouse::Hooks::install(hwnd);
+        if hooks.is_none() {
+            alert(
+                None,
+                w!("Win + 鼠标左键注册失败。请用托盘图标或已注册的键盘快捷键截图。"),
+            );
+        }
+        hooks
+    };
     let mut shot = None;
     let mut last = None;
     let mut msg = MSG::default();
     loop {
         pending(hwnd, &mut shot, icon)?;
-        match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
-            0 => break,
-            -1 => return Err(Error::from_thread()),
-            _ => {}
+        // A modal loop may have consumed WAKE during freeze/show.
+        if (shot.is_none() && win_mouse::pending()) || win_mouse::released() {
+            msg = MSG {
+                hwnd,
+                message: WAKE,
+                ..Default::default()
+            };
+        } else {
+            match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
+                0 => break,
+                -1 => return Err(Error::from_thread()),
+                _ => {}
+            }
         }
         pending(hwnd, &mut shot, icon)?;
+        if win_mouse::pending()
+            && msg.hwnd == hwnd
+            && matches!(msg.message, WM_KEYDOWN | WM_LBUTTONDOWN)
+        {
+            if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
+                cancel(hwnd, &mut shot);
+            }
+            continue;
+        }
         #[cfg(feature = "ocr")]
         if ocr::handle(hwnd, &mut shot, &mut last, &msg) {
             continue;
@@ -373,15 +415,21 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
         if m == TRAY_EVENT && msg.lParam.0 as u32 == WM_RBUTTONUP && exit_menu(hwnd)? {
             break;
         }
-        if m == WM_HOTKEY || (m == TRAY_EVENT && msg.lParam.0 as u32 == WM_LBUTTONUP) {
-            if shot.is_none() {
-                match Shot::freeze(hwnd).and_then(|s| {
-                    s.show(hwnd)?;
-                    Ok(s)
-                }) {
-                    Ok(s) => shot = Some(s),
-                    Err(_) => {
-                        cancel(hwnd, &mut shot);
+        let regular = m == WM_HOTKEY || (m == TRAY_EVENT && msg.lParam.0 as u32 == WM_LBUTTONUP);
+        if shot.is_none()
+            && ((m == WAKE && win_mouse::pending()) || (regular && win_mouse::reserve()))
+        {
+            match Shot::freeze(hwnd).and_then(|mut s| {
+                if win_mouse::aborted() || cancelled() {
+                    return Err(E_ABORT.into());
+                }
+                s.show(hwnd)?;
+                Ok(s)
+            }) {
+                Ok(s) => shot = Some(s),
+                Err(e) => {
+                    cancel(hwnd, &mut shot);
+                    if e.code() != E_ABORT {
                         alert(None, w!("无法冻结或显示全部屏幕，请重试。"));
                     }
                 }
@@ -409,6 +457,7 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
         if let Some(s) = shot.as_mut() {
             let before = s.selected;
             match m {
+                WAKE | WM_MOUSEMOVE if win_mouse::pending() => win_mouse::apply(s),
                 WM_LBUTTONDOWN => {
                     let fresh = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
                     let drag = Drag::begin(msg.pt, s.selected, fresh);
