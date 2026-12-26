@@ -1,4 +1,4 @@
-param([ValidateSet('base', 'pin', 'ocr', 'pin+ocr')][string]$Variant = 'base')
+param([ValidateSet('base', 'pin', 'ocr', 'pin+ocr', 'annotate', 'pin+annotate', 'ocr+annotate', 'pin+ocr+annotate')][string]$Variant = 'base')
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -54,7 +54,7 @@ try {
                 }
             }
         }
-        if ($name -eq 'upchirp.exe' -and $ocrEngine -ne ($Variant -match 'ocr$')) {
+        if ($name -eq 'upchirp.exe' -and $ocrEngine -ne ($Variant.Split('+') -contains 'ocr')) {
             throw "Unexpected OCR engine linkage for $Variant."
         }
         $file

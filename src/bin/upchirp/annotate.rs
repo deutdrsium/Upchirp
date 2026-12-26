@@ -3,14 +3,32 @@ use upchirp_annotate::{Document, Mark, Rgb, Sample, Stroke};
 use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 pub const CHARACTER: u32 = WM_APP + 6;
-const INK: Rgb = Rgb(238, 53, 55);
+const TOOLS: [Action; 9] = [
+    Action::Rectangle,
+    Action::Oval,
+    Action::Line,
+    Action::Arrow,
+    Action::Pen,
+    Action::Text,
+    Action::Highlight,
+    Action::Redact,
+    Action::Mosaic,
+];
+fn tool_key(action: Action) -> Option<VIRTUAL_KEY> {
+    TOOLS
+        .iter()
+        .position(|&a| a == action)
+        .map(|i| VIRTUAL_KEY(VK_1.0 + i as u16))
+}
 
 pub struct Editor {
     doc: Document,
     tool: VIRTUAL_KEY,
+    ink: Rgb,
+    width: usize,
     selected: Option<usize>,
     anchor: Option<POINT>,
     draft: Option<(usize, Mark)>,
@@ -72,11 +90,32 @@ impl Editor {
         Ok(Self {
             doc: Document::new(image.bounds, image.pixels)?,
             tool,
+            ink: Rgb(0, 0, 0),
+            width: 1,
             selected: None,
             anchor: None,
             draft: None,
             surrogate: None,
         })
+    }
+    fn sync(&mut self, ui: &mut view::ui::State, option: Option<Action>) {
+        let i = (self.tool.0 - VK_0.0) as usize;
+        ui.active = i.checked_sub(1).map(|n| TOOLS[n]);
+        let (width, color) = &mut ui.choices[i];
+        match option {
+            Some(Action::Width(n)) if n < 3 && self.tool != VK_8 => *width = n,
+            Some(Action::Color(n)) if n < 6 && self.tool != VK_9 => *color = n,
+            _ => {}
+        }
+        ui.width = *width;
+        ui.color = *color;
+        let [b, g, r, _] = ui.palette()[ui.color].to_le_bytes();
+        self.ink = Rgb(r, g, b);
+        self.width = ui.width;
+        ui.disabled.clear();
+        if !self.doc.can_undo() {
+            ui.disabled.push(Action::Undo);
+        }
     }
     pub fn draw(
         &mut self,
@@ -161,8 +200,8 @@ impl Editor {
         let p = self.doc.to_local(desktop)?;
         let r = area(a, p);
         let s = Stroke {
-            width: 3.,
-            color: INK,
+            width: [1., 3., 6.][self.width],
+            color: self.ink,
         };
         let mut index = self.doc.marks().len();
         let m = match self.tool {
@@ -202,8 +241,8 @@ impl Editor {
                 Mark::Text {
                     bounds,
                     text: String::new(),
-                    size: 24.,
-                    color: INK,
+                    size: [16., 24., 36.][self.width],
+                    color: self.ink,
                 }
             }
             VK_7 => {
@@ -216,13 +255,13 @@ impl Editor {
                 Mark::Highlight(
                     vec![p],
                     Stroke {
-                        color: Rgb(255, 242, 0),
-                        width: 18.,
+                        color: self.ink,
+                        width: [9., 18., 30.][self.width],
                     },
                 )
             }
-            VK_8 => Mark::Redact(r, Rgb(0, 0, 0)),
-            VK_9 => Mark::Mosaic(r, 14),
+            VK_8 => Mark::Redact(r, self.ink),
+            VK_9 => Mark::Mosaic(r, [7, 14, 28][self.width]),
             _ => return Err(E_INVALIDARG.into()),
         };
         self.draft = Some((index, m));
@@ -326,20 +365,43 @@ impl Editor {
     }
 }
 
-pub fn handle(shot: &mut Shot, msg: &MSG) -> Result<bool> {
+pub fn handle(shot: &mut Shot, msg: &MSG, clicked: Option<Action>) -> Result<bool> {
     let state = &mut shot.editor;
     let Some(bounds) = shot.selected else {
         return Ok(false);
     };
     let hwnd = msg.hwnd;
-    let key = VIRTUAL_KEY(msg.wParam.0 as u16);
+    let key = clicked
+        .and_then(tool_key)
+        .unwrap_or(VIRTUAL_KEY(msg.wParam.0 as u16));
     let ctrl = msg.message == WM_KEYDOWN && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-    if state.is_none() && msg.message == WM_KEYDOWN && !ctrl && tool(key) {
+    if state.is_none()
+        && (clicked.and_then(tool_key).is_some()
+            || (msg.message == WM_KEYDOWN && !ctrl && tool(key)))
+    {
         *state = Some(Editor::new(selected_pixels(&shot.screens, bounds)?, key)?);
     }
     let Some(e) = state else { return Ok(false) };
     let held = e.anchor.is_some();
     match msg.message {
+        WM_LBUTTONUP if !held && clicked.is_some() => {
+            if e.text() {
+                e.commit()?;
+            }
+            match clicked.unwrap() {
+                Action::Undo => {
+                    e.key(VK_Z, true, false)?;
+                }
+                Action::Width(_) | Action::Color(_) => {}
+                a if tool_key(a).is_some() => {
+                    e.key(key, false, false)?;
+                }
+                _ => {
+                    e.sync(&mut shot.view.ui, None);
+                    return Ok(false);
+                }
+            }
+        }
         WM_LBUTTONDOWN if !held => {
             if e.text() {
                 e.commit()?;
@@ -361,6 +423,10 @@ pub fn handle(shot: &mut Shot, msg: &MSG) -> Result<bool> {
             let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
             if key == VK_ESCAPE && !held && !e.text() && e.doc.marks().is_empty() {
                 *state = None;
+                shot.view.ui.active = None;
+                unsafe {
+                    InvalidateRect(Some(hwnd), None, false).ok()?;
+                }
                 return Ok(true);
             }
             if !e.key(key, ctrl, shift)? {
@@ -375,6 +441,7 @@ pub fn handle(shot: &mut Shot, msg: &MSG) -> Result<bool> {
                     && (matches!(key, VK_A | VK_R) && ctrl || key == VK_W && !ctrl)
                 {
                     *state = None;
+                    shot.view.ui.active = None;
                 }
                 return Ok(false);
             }
@@ -388,6 +455,7 @@ pub fn handle(shot: &mut Shot, msg: &MSG) -> Result<bool> {
             let _ = ReleaseCapture();
         }
     }
+    e.sync(&mut shot.view.ui, clicked);
     #[cfg(feature = "ocr")]
     {
         shot.review = None;

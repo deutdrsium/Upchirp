@@ -207,6 +207,9 @@ impl Document {
         self.commit(Change::Delete(i));
         Ok(())
     }
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
     pub fn undo(&mut self) -> bool {
         let Some(c) = self.undo.pop() else {
             return false;

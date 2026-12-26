@@ -283,6 +283,36 @@ impl Review {
     }
 }
 
+pub(super) fn open(owner: HWND, s: &mut Shot) {
+    if s.review.is_some() || s.drag.is_some() || cancelled() {
+        return;
+    }
+    let Some(bounds) = s.selected else { return };
+    let Ok(limit) = windows::Media::Ocr::OcrEngine::MaxImageDimension() else {
+        alert(Some(owner), w!("系统文字识别不可用。"));
+        return;
+    };
+    if (bounds.right - bounds.left).max(bounds.bottom - bounds.top) as u32 > limit {
+        alert(Some(owner), w!("选区过大，请缩小选区后重试。"));
+        return;
+    }
+    match s.deliver(Action::Ocr, |_, image| {
+        let mut review = Review::new(owner, image)?;
+        review.start(ZH)?;
+        if cancelled() {
+            return Err(E_ABORT.into());
+        }
+        unsafe {
+            let _ = ShowWindow(review.hwnd, SW_SHOW);
+        }
+        Ok(review)
+    }) {
+        Ok(review) => s.review = Some(review),
+        Err(_) if cancelled() => {}
+        Err(_) => alert(Some(owner), w!("无法启动文字识别，请重试。")),
+    }
+}
+
 pub(super) fn handle(
     owner: HWND,
     shot: &mut Option<Shot>,
@@ -313,33 +343,7 @@ pub(super) fn handle(
         if s.editor.as_ref().is_some_and(|e| e.busy()) {
             return false;
         }
-        if active.is_none()
-            && let Some(bounds) = s.selected
-        {
-            let Ok(limit) = windows::Media::Ocr::OcrEngine::MaxImageDimension() else {
-                alert(Some(owner), w!("系统文字识别不可用。"));
-                return true;
-            };
-            if (bounds.right - bounds.left).max(bounds.bottom - bounds.top) as u32 > limit {
-                alert(Some(owner), w!("选区过大，请缩小选区后重试。"));
-                return true;
-            }
-            match s.final_image().and_then(|image| {
-                let mut review = Review::new(owner, image)?;
-                review.start(ZH)?;
-                if cancelled() {
-                    return Err(E_ABORT.into());
-                }
-                unsafe {
-                    let _ = ShowWindow(review.hwnd, SW_SHOW);
-                }
-                Ok(review)
-            }) {
-                Ok(review) => s.review = Some(review),
-                Err(_) if cancelled() => {}
-                Err(_) => alert(Some(owner), w!("无法启动文字识别，请重试。")),
-            }
-        }
+        open(owner, s);
         return true;
     }
     let Some(review) = active.as_mut() else {

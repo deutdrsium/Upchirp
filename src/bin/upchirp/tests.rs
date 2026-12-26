@@ -157,6 +157,9 @@ fn hidden_swap_chain_cancel_retry_and_release() -> Result<()> {
         view.draw(None)?;
         view.draw(Some(b))?;
         let mut shot = Some(Shot {
+            motion: false,
+            settling: None,
+            pressed: None,
             #[cfg(feature = "annotate")]
             editor: None,
             #[cfg(feature = "ocr")]
@@ -194,6 +197,26 @@ fn hidden_swap_chain_cancel_retry_and_release() -> Result<()> {
             if !retry {
                 shot.as_mut().unwrap().review = Some(review()?);
             }
+        }
+        let s = shot.as_mut().unwrap();
+        s.phase(hwnd, Phase::Settling(Duration::ZERO));
+        assert_eq!(s.view.ui.phase, Phase::Settled);
+        s.motion = true;
+        for style in [Style::Glow, Style::Plain] {
+            s.view.ui.style = style;
+            s.phase(hwnd, Phase::Settling(Duration::ZERO));
+            let t = s.settling.unwrap();
+            assert!(s.tick(hwnd, t + Duration::from_millis(110)));
+            s.phase(hwnd, Phase::Dragging);
+            assert!(!s.tick(hwnd, t + Duration::from_secs(1)));
+            s.phase(hwnd, Phase::Settling(Duration::ZERO));
+            assert!(s.tick(hwnd, s.settling.unwrap() + s.view.ui.duration()));
+            assert_eq!(s.view.ui.phase, Phase::Settled);
+            assert!(!s.tick(hwnd, Instant::now()));
+        }
+        #[cfg(feature = "annotate")]
+        if retry {
+            annotate::tests::shared_outputs(hwnd, s)?;
         }
         if retry {
             let mut last = None;

@@ -15,6 +15,85 @@ fn sample() -> Image {
     }
 }
 
+pub(crate) fn shared_outputs(hwnd: HWND, s: &mut Shot) -> Result<()> {
+    let click = |s: &mut Shot, a| {
+        handle(
+            s,
+            &MSG {
+                hwnd,
+                message: WM_LBUTTONUP,
+                ..Default::default()
+            },
+            Some(a),
+        )
+    };
+    #[cfg(feature = "ocr")]
+    {
+        s.review = Some(ocr::Review::new(hwnd, s.final_image()?)?);
+    }
+    assert!(click(s, Action::Line)?);
+    #[cfg(feature = "ocr")]
+    assert!(s.review.is_none());
+    assert!(click(s, Action::Color(2))?);
+    assert!(click(s, Action::Width(2))?);
+    assert!(click(s, Action::Redact)?);
+    assert_eq!(s.view.ui.color, 4);
+    assert!(click(s, Action::Color(3))?);
+    assert!(click(s, Action::Mosaic)?);
+    assert!(click(s, Action::Width(0))?);
+    let e = s.editor.as_mut().unwrap();
+    for (key, a, width, color) in [
+        (VK_3, Action::Line, 2, 2),
+        (VK_9, Action::Mosaic, 0, 0),
+        (VK_8, Action::Redact, 1, 3),
+    ] {
+        assert_eq!(tool_key(a), Some(key));
+        assert!(e.key(key, false, false)?);
+        e.sync(&mut s.view.ui, None);
+        assert_eq!(
+            (s.view.ui.active, s.view.ui.width, s.view.ui.color),
+            (Some(a), width, color)
+        );
+    }
+    e.begin(POINT { x: -12, y: 4 })?;
+    assert!(
+        s.deliver(Action::Copy, |_, _| -> Result<()> { panic!() })
+            .is_err()
+    );
+    let e = s.editor.as_mut().unwrap();
+    e.finish(POINT { x: 10, y: 20 })?;
+    e.sync(&mut s.view.ui, None);
+    assert!(click(s, Action::Undo)?);
+    assert_eq!(s.final_image()?.pixels[4 * (32 * 8 + 8)], 70);
+    s.editor.as_mut().unwrap().key(VK_Y, true, false)?;
+    s.redraw()?;
+    let expected = s.final_image()?;
+    let opaque = (s.view.ui.palette()[3] | 0xff000000).to_le_bytes();
+    let i = 4 * (32 * 8 + 8);
+    assert_eq!(&expected.pixels[i..i + 4], &opaque);
+    for corner in [0, 31, 992, 1023] {
+        assert_eq!(&expected.pixels[corner * 4..corner * 4 + 3], &[70; 3]);
+    }
+    for a in [
+        Action::Copy,
+        Action::Save,
+        Action::Pin,
+        Action::Ocr,
+        Action::Hang,
+    ]
+    .into_iter()
+    .filter(controls::available)
+    {
+        s.deliver(a, |action, image| {
+            assert_eq!(action, a);
+            assert_eq!(image.pixels, expected.pixels);
+            assert_eq!(image.bounds, s.bounds);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 #[test]
 fn keyboard_tools_commit_once_and_share_flat_output() -> Result<()> {
     let screens = [sample()];

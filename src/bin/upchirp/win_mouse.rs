@@ -96,11 +96,19 @@ pub fn aborted() -> bool {
 pub fn pending() -> bool {
     matches!(INPUT.phase.load(SeqCst), HELD | RELEASED)
 }
-pub fn apply(s: &mut Shot) {
+pub fn apply(s: &mut Shot, hwnd: HWND) {
     // Acquire the final point only after observing the release. A later move
     // can never replace it, even when freeze() took the entire drag.
-    INPUT.change(RELEASED, BUSY);
+    let released = INPUT.change(RELEASED, BUSY);
     s.selected = INPUT.region(s.bounds, &s.screens);
+    s.view
+        .ui
+        .sample_pointer(point(INPUT.end.load(SeqCst)), &s.screens);
+    if released {
+        s.phase(hwnd, Phase::Settling(Duration::ZERO));
+    } else if s.view.ui.phase != Phase::Dragging {
+        s.phase(hwnd, Phase::Dragging);
+    }
 }
 
 #[derive(Clone, Copy, Default)]

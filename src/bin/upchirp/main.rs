@@ -2,6 +2,7 @@
 
 #[cfg(feature = "annotate")]
 mod annotate;
+mod controls;
 #[cfg(feature = "ocr")]
 mod ocr;
 mod output;
@@ -14,8 +15,12 @@ mod view;
 mod win_mouse;
 
 use output::Image;
-use std::{cell::Cell, time::Duration};
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
 use upchirp::{Capture, Method, Monitor, monitors};
+use view::ui::{Action, Phase, Style};
 use windows::{
     Win32::{
         Foundation::*,
@@ -50,6 +55,7 @@ fn cancelled() -> bool {
 const REDRAW: u32 = WM_APP + 3;
 const LOST: u32 = WM_APP + 4;
 const TRAY_EVENT: u32 = WM_APP + 5;
+const SETTINGS: u32 = WM_APP + 9;
 const HOTKEY: i32 = 1;
 
 fn dimensions(b: RECT) -> Result<(usize, usize)> {
@@ -71,6 +77,9 @@ struct Shot {
     screens: Vec<Image>,
     bounds: RECT,
     view: view::View,
+    settling: Option<Instant>,
+    motion: bool,
+    pressed: Option<Action>,
     drag: Option<Drag>,
     selected: Option<RECT>,
 }
@@ -101,6 +110,21 @@ impl Shot {
         selected_pixels(&self.screens, bounds)
     }
 
+    fn deliver<T>(
+        &self,
+        action: Action,
+        send: impl FnOnce(Action, Image) -> Result<T>,
+    ) -> Result<T> {
+        if !controls::available(&action)
+            || !matches!(
+                action,
+                Action::Copy | Action::Save | Action::Pin | Action::Ocr | Action::Hang
+            )
+        {
+            return Err(E_INVALIDARG.into());
+        }
+        send(action, self.final_image()?)
+    }
     fn redraw(&mut self) -> Result<()> {
         self.view.draw_with(self.selected, |_target| {
             #[cfg(feature = "annotate")]
@@ -110,7 +134,7 @@ impl Shot {
             Ok(())
         })
     }
-    fn freeze(hwnd: HWND) -> Result<Self> {
+    fn freeze(hwnd: HWND, style: Style) -> Result<Self> {
         let monitors = monitors()?;
         let bounds = desktop(&monitors)?;
         let mut frames = Vec::new();
@@ -140,8 +164,15 @@ impl Shot {
                 SWP_NOACTIVATE,
             )?;
         }
-        let view = view::View::new(hwnd, bounds, &screens)?;
+        let mut view = view::View::new(hwnd, bounds, &screens)?;
+        view.ui.style = style;
+        view.ui.available.retain(controls::available);
+        #[cfg(feature = "annotate")]
+        view.ui.disabled.push(Action::Undo);
         Ok(Self {
+            settling: None,
+            motion: false,
+            pressed: None,
             #[cfg(feature = "annotate")]
             editor: None,
             #[cfg(feature = "ocr")]
@@ -165,8 +196,9 @@ impl Shot {
                 return Err(E_FAIL.into());
             }
         }
+        self.system_style(hwnd);
         if win_mouse::pending() {
-            win_mouse::apply(self);
+            win_mouse::apply(self, hwnd);
         }
         self.view.draw(self.selected)
     }
@@ -185,6 +217,7 @@ fn selected_pixels(screens: &[Image], bounds: RECT) -> Result<Image> {
 
 fn cancel(hwnd: HWND, shot: &mut Option<Shot>) {
     unsafe {
+        let _ = KillTimer(Some(hwnd), controls::CLOCK);
         if GetCapture() == hwnd {
             let _ = ReleaseCapture();
         }
@@ -230,6 +263,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             WM_CHAR => {
                 // IMEs can send characters synchronously through DefWindowProcW.
                 let _ = PostMessageW(Some(hwnd), annotate::CHARACTER, w, l);
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                let _ = PostMessageW(Some(hwnd), SETTINGS, WPARAM(0), LPARAM(0));
             }
             WM_CAPTURECHANGED => {
                 let _ = PostMessageW(Some(hwnd), LOST, w, l);
@@ -310,14 +346,31 @@ fn tray(hwnd: HWND, key: Option<VIRTUAL_KEY>) -> Result<NOTIFYICONDATAW> {
     }
 }
 
-fn exit_menu(hwnd: HWND) -> Result<bool> {
+fn exit_menu(hwnd: HWND, style: &mut Style) -> Result<bool> {
     unsafe {
         let mut p = POINT::default();
         GetCursorPos(&mut p)?;
         let menu = CreatePopupMenu()?;
-        let result = AppendMenuW(menu, MF_STRING, 1, w!("退出")).map(|_| {
+        let result = (|| {
+            for (id, value, label) in [
+                (2, Style::Glow, w!("发光选框 (&G)")),
+                (3, Style::Plain, w!("简洁选框 (&P)")),
+            ] {
+                AppendMenuW(
+                    menu,
+                    if *style == value {
+                        MF_CHECKED
+                    } else {
+                        MF_STRING
+                    },
+                    id,
+                    label,
+                )?;
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+            AppendMenuW(menu, MF_STRING, 1, w!("退出"))?;
             let _ = SetForegroundWindow(hwnd);
-            TrackPopupMenu(
+            let choice = TrackPopupMenu(
                 menu,
                 TPM_RETURNCMD | TPM_RIGHTBUTTON,
                 p.x,
@@ -326,8 +379,21 @@ fn exit_menu(hwnd: HWND) -> Result<bool> {
                 hwnd,
                 None,
             )
-            .0 == 1
-        });
+            .0;
+            if matches!(choice, 2 | 3) {
+                let next = if choice == 2 {
+                    Style::Glow
+                } else {
+                    Style::Plain
+                };
+                if controls::save(next).is_ok() {
+                    *style = next;
+                } else {
+                    alert(None, w!("选框设置保存失败。"));
+                }
+            }
+            Ok(choice == 1)
+        })();
         let _ = DestroyMenu(menu);
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         result
@@ -368,6 +434,7 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
         }
         hooks
     };
+    let mut style = controls::load();
     let mut shot = None;
     let mut last = None;
     let mut msg = MSG::default();
@@ -412,14 +479,14 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
             continue;
         }
         let m = msg.message;
-        if m == TRAY_EVENT && msg.lParam.0 as u32 == WM_RBUTTONUP && exit_menu(hwnd)? {
+        if m == TRAY_EVENT && msg.lParam.0 as u32 == WM_RBUTTONUP && exit_menu(hwnd, &mut style)? {
             break;
         }
         let regular = m == WM_HOTKEY || (m == TRAY_EVENT && msg.lParam.0 as u32 == WM_LBUTTONUP);
         if shot.is_none()
             && ((m == WAKE && win_mouse::pending()) || (regular && win_mouse::reserve()))
         {
-            match Shot::freeze(hwnd).and_then(|mut s| {
+            match Shot::freeze(hwnd, style).and_then(|mut s| {
                 if win_mouse::aborted() || cancelled() {
                     return Err(E_ABORT.into());
                 }
@@ -436,11 +503,57 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
             }
             continue;
         }
+        let mut clicked = None;
+        let mut dirty = m == REDRAW;
+        if let Some(s) = shot.as_mut() {
+            match m {
+                WM_TIMER if msg.wParam.0 == controls::CLOCK => dirty = s.tick(hwnd, Instant::now()),
+                SETTINGS => {
+                    s.system_style(hwnd);
+                    dirty = true;
+                }
+                WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP if !win_mouse::pending() => {
+                    dirty = s.pointer(msg.pt);
+                    if m == WM_LBUTTONDOWN
+                        && s.drag.is_none()
+                        && let Some(r) = s.selected
+                    {
+                        let (layout, _) = s.view.layout(r);
+                        if controls::on_panel(&layout, msg.pt) {
+                            s.pressed = s.view.ui.hit_test(&layout, msg.pt);
+                            if s.pressed.is_some() {
+                                unsafe {
+                                    SetCapture(hwnd);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if m == WM_LBUTTONUP
+                        && let Some(action) = s.pressed.take()
+                    {
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                        if s.view.ui.hover != Some(action) {
+                            continue;
+                        }
+                        clicked = Some(action);
+                    }
+                }
+                LOST if unsafe { GetCapture() } != hwnd => s.pressed = None,
+                _ => {}
+            }
+        }
+        if clicked == Some(Action::Cancel) {
+            cancel(hwnd, &mut shot);
+            continue;
+        }
         #[cfg(feature = "annotate")]
         if let Some(s) = shot.as_mut()
             && s.drag.is_none()
         {
-            match annotate::handle(s, &msg) {
+            match annotate::handle(s, &msg, clicked) {
                 Ok(true) => continue,
                 Ok(false) => (),
                 Err(_) => {
@@ -457,12 +570,17 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
         if let Some(s) = shot.as_mut() {
             let before = s.selected;
             match m {
-                WAKE | WM_MOUSEMOVE if win_mouse::pending() => win_mouse::apply(s),
+                WAKE | WM_MOUSEMOVE if win_mouse::pending() => {
+                    win_mouse::apply(s, hwnd);
+                    dirty = true;
+                }
                 WM_LBUTTONDOWN => {
                     let fresh = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
                     let drag = Drag::begin(msg.pt, s.selected, fresh);
                     s.selected = drag.at(msg.pt, s.bounds);
                     s.drag = Some(drag);
+                    s.phase(hwnd, Phase::Dragging);
+                    dirty = true;
                     unsafe {
                         SetCapture(hwnd);
                     }
@@ -478,36 +596,50 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
                             s.selected = drag.previous;
                         }
                         s.drag = None;
+                        s.phase(hwnd, Phase::Settling(Duration::ZERO));
+                        dirty = true;
                         unsafe {
                             let _ = ReleaseCapture();
                         }
                     }
                 }
-                WM_KEYDOWN if s.drag.is_none() => {
+                WM_KEYDOWN | WM_LBUTTONUP
+                    if s.drag.is_none() && (m == WM_KEYDOWN || clicked.is_some()) =>
+                {
                     let key = VIRTUAL_KEY(msg.wParam.0 as u16);
                     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-                    let repeat = msg.lParam.0 & (1 << 30) != 0;
-                    let failure = match key {
-                        VK_RETURN => Some(w!("无法写入剪贴板，选区已保留。请重试。")),
-                        VK_C if ctrl => Some(w!("无法写入剪贴板，选区已保留。请重试。")),
-                        VK_S if ctrl => Some(w!("保存失败，选区已保留。请重试。")),
+                    let repeat = m == WM_KEYDOWN && msg.lParam.0 & (1 << 30) != 0;
+                    let action = clicked.or(match key {
+                        VK_RETURN => Some(Action::Copy),
+                        VK_C if ctrl => Some(Action::Copy),
+                        VK_S if ctrl => Some(Action::Save),
                         #[cfg(feature = "pin")]
-                        VK_P if !ctrl && !shift => Some(w!("贴图失败，选区已保留。请重试。")),
+                        VK_P if !ctrl && !shift => Some(Action::Pin),
                         _ => None,
-                    };
+                    });
                     if !repeat
                         && s.selected.is_some()
-                        && let Some(message) = failure
+                        && let Some(action) = action
                     {
-                        let result = s.final_image().and_then(|image| match key {
+                        #[cfg(feature = "ocr")]
+                        if action == Action::Ocr {
+                            ocr::open(hwnd, s);
+                            continue;
+                        }
+                        let result = s.deliver(action, |action, image| match action {
                             #[cfg(feature = "pin")]
-                            VK_P => pins.add(image),
-                            VK_S => output::save(hwnd, image),
-                            _ => output::copy(hwnd, &image).map(|_| true),
+                            Action::Pin => pins.add(image),
+                            Action::Save => output::save(hwnd, image),
+                            Action::Copy => output::copy(hwnd, &image).map(|_| true),
+                            _ => Err(E_INVALIDARG.into()),
                         });
                         if complete(hwnd, &mut shot, &mut last, result).is_err() {
-                            alert(Some(hwnd), message);
+                            let message = windows::core::HSTRING::from(format!(
+                                "{}失败，选区已保留。请重试。",
+                                action.label()
+                            ));
+                            alert(Some(hwnd), PCWSTR(message.as_ptr()));
                         }
                         continue;
                     }
@@ -527,14 +659,20 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
                         candidate.filter(|&r| selection::valid(r, s.bounds, &s.screens))
                     {
                         s.selected = Some(r);
+                        if before != s.selected {
+                            s.phase(hwnd, Phase::Settled);
+                            s.hover();
+                        }
                     }
                 }
                 LOST if s.drag.is_some() && unsafe { GetCapture() } != hwnd => {
                     s.selected = s.drag.take().unwrap().previous;
+                    s.phase(hwnd, Phase::Settled);
+                    dirty = true;
                 }
                 _ => {}
             }
-            if (m == REDRAW || before != s.selected) && s.redraw().is_err() {
+            if (dirty || before != s.selected) && s.redraw().is_err() {
                 cancel(hwnd, &mut shot);
                 alert(None, w!("显示失败，请重新截图。"));
             }
