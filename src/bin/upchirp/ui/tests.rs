@@ -52,6 +52,32 @@ fn missing_groups_shrink_and_recenter() {
     );
 }
 #[test]
+fn plain_size_appears_once() {
+    let m = area(0, 0, 3840, 2160);
+    let r = area(500, 300, 1500, 900);
+    let mut state = State {
+        style: Style::Plain,
+        ..Default::default()
+    };
+    let l = state.layout(r, m, 96);
+    assert!(l.chip.is_some());
+    assert_eq!(l.separators.len(), 2);
+    assert_eq!(l.toolbar.unwrap(), rect(762., 914., 476., 38.));
+    state.available = vec![Cancel, Copy];
+    let l = state.layout(r, m, 96);
+    assert!(l.separators.is_empty());
+    assert_eq!(l.toolbar.unwrap(), rect(966., 914., 68., 38.));
+    state.available.clear();
+    assert!(state.layout(r, m, 96).toolbar.is_none());
+    state.phase = Phase::Dragging;
+    for dpi in [96, 192] {
+        let l = state.layout(m, m, dpi);
+        assert!(l.chip.is_none());
+        let mag = l.magnifier.unwrap();
+        assert!(mag.right - mag.left >= (2. * 8. + 70. + 6. + 58.) * dpi as f32 / 96.);
+    }
+}
+#[test]
 fn pointer_sample_and_timing() {
     let mut state = State::default();
     let screen = Image {
@@ -225,7 +251,10 @@ fn renders() -> Result<()> {
             )?;
             let painter = Painter::new(&rt)?;
             for theme in [Theme::Light, Theme::Dark] {
-                let screen = chirp(w, h, k, theme == Theme::Dark);
+                let mut screen = chirp(w, h, k, theme == Theme::Dark);
+                if w == 3840 {
+                    screen.pixels.last_chunk_mut::<4>().unwrap().fill(255);
+                }
                 let bounds = screen.bounds;
                 let all = local(bounds, bounds);
                 let bitmap = rt.CreateBitmap(
@@ -245,6 +274,8 @@ fn renders() -> Result<()> {
                 for style in [Style::Glow, Style::Plain] {
                     for (name, x, y, right, bottom, phase) in [
                         ("settled", 138, 140, 594, 344, Phase::Settled),
+                        ("hover", 138, 140, 594, 344, Phase::Settled),
+                        ("wide", 0, 0, 0, 0, Phase::Dragging),
                         ("dragging", 138, 140, 470, 231, Phase::Dragging),
                         (
                             "peak",
@@ -259,17 +290,23 @@ fn renders() -> Result<()> {
                         ("right", 404, 140, 860, 344, Phase::Settled),
                         ("bottom", 138, 296, 594, 500, Phase::Settled),
                     ] {
-                        if style == Style::Plain && name == "peak" {
+                        if style == Style::Plain && matches!(name, "peak" | "hover" | "wide") {
                             continue;
                         }
-                        let bench = w == 3840;
+                        let wide = name == "wide";
+                        if wide && (w != 3840 || theme == Theme::Dark) {
+                            continue;
+                        }
+                        let bench = w == 3840 && !wide;
                         if bench
                             && (theme == Theme::Dark
                                 || !matches!(name, "settled" | "dragging" | "peak"))
                         {
                             continue;
                         }
-                        let r = if bench {
+                        let r = if wide {
+                            bounds
+                        } else if bench {
                             area(500, 300, 3300, 1700)
                         } else {
                             area(x * k, y * k, right * k, bottom * k)
@@ -282,16 +319,20 @@ fn renders() -> Result<()> {
                             ..Default::default()
                         };
                         state.sample_pointer(
-                            if phase == Phase::Dragging {
+                            if wide {
+                                POINT { x: w - 1, y: h - 1 }
+                            } else if phase == Phase::Dragging {
                                 POINT {
                                     x: r.right,
                                     y: r.bottom,
                                 }
-                            } else {
+                            } else if name == "hover" {
                                 POINT {
                                     x: r.left + 20,
                                     y: r.top + 20,
                                 }
+                            } else {
+                                POINT::default()
                             },
                             std::slice::from_ref(&screen),
                         );
@@ -342,6 +383,21 @@ fn renders() -> Result<()> {
                             }
                         }
                         context.Unmap(&read, 0);
+                        if wide {
+                            assert_eq!(state.rgb, Some(0xffffff));
+                            let mag = state.layout(r, bounds, dpi).magnifier.unwrap();
+                            for y in mag.bottom as i32 - 20 * k..mag.bottom as i32 - 5 * k {
+                                for x in mag.left as i32..mag.right as i32 {
+                                    let i = ((y * w + x) * 3) as usize;
+                                    if rgb[i] < 150 {
+                                        assert!(
+                                            x >= mag.left as i32 + 8 * k
+                                                && x < mag.right as i32 - 8 * k
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         let file = std::fs::File::create(
                             folder.join(format!("{dpi}-{style:?}-{theme:?}-{name}.png")),
                         )

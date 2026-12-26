@@ -156,6 +156,8 @@ struct Design {
     swatch_border: u32,
     crosshair: u32,
     mag_hex: f32,
+    mag_pad: f32,
+    mag_space: f32,
     outline: f32,
     active_ink: u32,
     disabled: f32,
@@ -238,7 +240,9 @@ impl Design {
             shadow_blur: 18.,
             swatch_border: 0x888888,
             crosshair: 0x808080,
-            mag_hex: 60.,
+            mag_hex: 58.,
+            mag_pad: 8.,
+            mag_space: 6.,
             outline: if d { 2. } else { 0. },
             active_ink: if d { 0x16242a } else { 0x22343c },
             disabled: 0.35,
@@ -364,7 +368,7 @@ impl State {
         let digits = (selection.right - selection.left).to_string().len()
             + (selection.bottom - selection.top).to_string().len();
         let readout = t.readout + (digits.saturating_sub(6) as f32) * t.font * 0.6;
-        if self.style == Style::Plain {
+        if self.style == Style::Plain && self.phase != Phase::Dragging {
             let w = (readout - t.pad * 2.) * k;
             let h = t.chip_h * k;
             let y = s.top - h - t.chip_gap * k;
@@ -378,7 +382,9 @@ impl State {
         let ms = match self.phase {
             Phase::Dragging => {
                 let (x, y) = (self.pointer.x as f32, self.pointer.y as f32);
-                let w = (t.mag_w + digits.saturating_sub(6) as f32 * t.small * 0.6) * k;
+                // Reserve tabular digits and the spaced multiplication sign at 12 units.
+                let size = ((digits as f32 * 0.56 + 1.4) * t.small).ceil();
+                let w = t.mag_w.max(2. * t.mag_pad + size + t.mag_space + t.mag_hex) * k;
                 let h = w * 10. / 15. + t.mag_h * k;
                 let above = y + t.gap * k + h > m.bottom - t.margin * k;
                 let mx = if x + (t.mag_gap + t.margin) * k + w > m.right
@@ -409,15 +415,20 @@ impl State {
         let options = self.active.is_some_and(|a| {
             groups[0].contains(&a) && self.available.contains(&a) && !self.disabled.contains(&a)
         });
+        let groups = groups.into_iter().filter(|g| count(g) > 0);
+        let readout = if self.style == Style::Glow {
+            readout
+        } else {
+            0.
+        };
+        let items = groups.clone().count() + usize::from(readout > 0.);
+        if items == 0 {
+            return l;
+        }
         let width = 2. * t.pad
             + readout
-            + groups
-                .iter()
-                .map(|g| match count(g) {
-                    0 => 0.,
-                    n => t.sep + n as f32 * t.button,
-                })
-                .sum::<f32>();
+            + (items - 1) as f32 * t.sep
+            + groups.clone().map(count).sum::<usize>() as f32 * t.button;
         let k = k.min(
             (m.right - m.left - 2. * t.margin * k)
                 / width.max(if options { t.option_width() } else { 0. }),
@@ -442,16 +453,15 @@ impl State {
         l.toolbar = Some(rect(x, y, w, h));
         let mut bx = x + (t.pad + readout) * k;
         for g in groups {
-            if count(g) == 0 {
-                continue;
+            if readout > 0. || !l.buttons.is_empty() {
+                l.separators.push(rect(
+                    bx + t.pad * k,
+                    y + (t.pad + t.sep_pad) * k,
+                    t.unit * k,
+                    (t.button - 2. * t.sep_pad) * k,
+                ));
+                bx += t.sep * k;
             }
-            l.separators.push(rect(
-                bx + t.pad * k,
-                y + (t.pad + t.sep_pad) * k,
-                t.unit * k,
-                (t.button - 2. * t.sep_pad) * k,
-            ));
-            bx += t.sep * k;
             for &a in g.iter().filter(installed) {
                 l.buttons
                     .push((a, rect(bx, y + t.pad * k, t.button * k, t.button * k)));

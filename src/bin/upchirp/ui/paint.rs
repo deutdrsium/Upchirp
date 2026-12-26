@@ -292,6 +292,12 @@ impl Painter {
                         self.transform(m.M31 + x, m.M32 + y, sx, sy);
                         rt.DrawGeometry(
                             &self.icons[ACTIONS.len()],
+                            self.color(t.black, t.frame_alpha * t.outer_alpha),
+                            t.corner + 2. * t.unit,
+                            &self.stroke,
+                        );
+                        rt.DrawGeometry(
+                            &self.icons[ACTIONS.len()],
                             self.color(t.white, 1.),
                             t.corner,
                             &self.stroke,
@@ -336,22 +342,24 @@ impl Painter {
             if let Some(o) = l.options {
                 self.panel(o, k, t.small_radius, t, shadows, a);
             }
-            let end = l
-                .separators
-                .first()
-                .map_or(r.right, |sep| sep.left - t.pad * k);
-            self.text(
-                size,
-                &self.size,
-                Rect {
-                    left: r.left + t.pad * k,
-                    right: end,
-                    ..r
-                },
-                k,
-                t.ink,
-                a,
-            );
+            if state.style == Style::Glow {
+                let end = l
+                    .separators
+                    .first()
+                    .map_or(r.right, |sep| sep.left - t.pad * k);
+                self.text(
+                    size,
+                    &self.size,
+                    Rect {
+                        left: r.left + t.pad * k,
+                        right: end,
+                        ..r
+                    },
+                    k,
+                    t.ink,
+                    a,
+                );
+            }
             for sep in &l.separators {
                 rt.FillRectangle(sep, self.color(t.line, a));
             }
@@ -517,13 +525,14 @@ impl Painter {
                     self.color(t.crosshair, 0.4),
                 );
             }
-            let split = r.right - t.mag_hex * k;
+            let split = r.right - (t.mag_pad + t.mag_hex) * k;
             self.text(
                 size,
                 &self.small,
                 Rect {
                     top: bottom,
-                    right: split,
+                    left: r.left + t.mag_pad * k,
+                    right: split - t.mag_space * k,
                     ..r
                 },
                 k,
@@ -537,6 +546,7 @@ impl Painter {
                     Rect {
                         top: bottom,
                         left: split,
+                        right: r.right - t.mag_pad * k,
                         ..r
                     },
                     k,
