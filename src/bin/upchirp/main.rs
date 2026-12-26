@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 
 mod output;
+#[cfg(feature = "pin")]
+mod pin;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -264,6 +266,8 @@ fn exit_menu(hwnd: HWND) -> Result<bool> {
 }
 
 fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
+    #[cfg(feature = "pin")]
+    let mut pins = pin::Pins::new()?;
     let mut shot = None;
     let mut msg = MSG::default();
     loop {
@@ -271,6 +275,10 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
             0 => break,
             -1 => return Err(Error::from_thread()),
             _ => {}
+        }
+        #[cfg(feature = "pin")]
+        if pins.handle(&msg, shot.is_some()) {
+            continue;
         }
         let m = msg.message;
         if m == RESTORE_TRAY {
@@ -326,6 +334,18 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
                 WM_KEYDOWN if s.anchor.is_none() && msg.lParam.0 & (1 << 30) == 0 => {
                     let key = VIRTUAL_KEY(msg.wParam.0 as u16);
                     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                    #[cfg(feature = "pin")]
+                    if key == VK_P
+                        && !ctrl
+                        && let Some(bounds) = s.selected
+                    {
+                        let result =
+                            output::crop(&s.screens, bounds).and_then(|image| pins.add(image));
+                        if complete(hwnd, &mut shot, result).is_err() {
+                            alert(Some(hwnd), w!("贴图失败，选区已保留。请重试。"));
+                        }
+                        continue;
+                    }
                     if key == VK_RETURN || (ctrl && matches!(key, VK_C | VK_S)) {
                         let result = s.export(hwnd, key == VK_S);
                         if complete(hwnd, &mut shot, result).is_err() {
