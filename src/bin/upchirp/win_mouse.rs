@@ -115,10 +115,21 @@ pub fn apply(s: &mut Shot, hwnd: HWND) {
 struct Keys {
     win: u8,
     conflict: bool,
+    cancelled_escape: bool,
     swallowing: bool,
 }
 impl Keys {
-    fn key(&mut self, vk: VIRTUAL_KEY, down: bool) {
+    fn key(&mut self, input: &Gesture, vk: VIRTUAL_KEY, down: bool) -> bool {
+        if vk == VK_ESCAPE {
+            if self.cancelled_escape {
+                self.cancelled_escape = down;
+                return false;
+            }
+            if down && input.abort() {
+                self.cancelled_escape = true;
+                return true;
+            }
+        }
         let bit = match vk {
             VK_LWIN => 1,
             VK_RWIN => 2,
@@ -126,7 +137,7 @@ impl Keys {
                 if self.win != 0 && down {
                     self.conflict = true;
                 }
-                return;
+                return false;
             }
         };
         if down {
@@ -138,6 +149,7 @@ impl Keys {
         } else {
             self.win &= !bit;
         }
+        false
     }
     fn mouse(
         &mut self,
@@ -205,9 +217,9 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let down = !event.flags.contains(LLKHF_UP);
                 let vk = VIRTUAL_KEY(event.vkCode as u16);
                 let mut keys = KEYS.get();
-                keys.key(vk, down);
+                let cancelled = keys.key(&INPUT, vk, down);
                 KEYS.set(keys);
-                if vk == VK_ESCAPE && down && INPUT.abort() {
+                if cancelled {
                     wake();
                     return LRESULT(1);
                 }
