@@ -1,5 +1,119 @@
 use super::*;
 
+#[test]
+#[ignore = "expected failure: hit order differs from export"]
+fn review_redact_hit_order() -> Result<()> {
+    let screens = [-64, 0].map(|left| Image {
+        bounds: RECT {
+            left,
+            right: left + 64,
+            ..B
+        },
+        pixels: vec![121; 64 * 64 * 4],
+    });
+    let mut e = Editor::new(output::crop(&screens, B)?, VK_8)?;
+    let p = |x, y| POINT { x, y };
+    e.begin(p(-8, 20))?;
+    e.finish(p(7, 35))?;
+    e.key(VK_9, false, false)?;
+    e.begin(p(-16, 16))?;
+    e.finish(p(15, 39))?;
+    let pixel = |pixels: &[u8], x: usize| pixels[4 * (128 * 12 + x)];
+    assert_eq!(pixel(&e.doc.export()?, 64), 0);
+    e.key(VK_0, false, false)?;
+    e.begin(p(0, 24))?;
+    e.update(p(32, 24))?;
+    e.key(VK_ESCAPE, false, false)?;
+    assert_eq!(pixel(&e.doc.export()?, 64), 0);
+    e.begin(p(0, 24))?;
+    e.finish(p(32, 24))?;
+    let out = final_image(Some(&e), &screens, B)?;
+    assert_eq!((pixel(&out.pixels, 64), pixel(&out.pixels, 96)), (121, 0));
+    Ok(())
+}
+
+#[cfg(feature = "ocr")]
+#[test]
+#[ignore = "run in isolation because window() registers a process-wide class"]
+fn review_hidden_outputs() -> Result<()> {
+    let hwnd = window()?;
+    let screens = vec![
+        Image {
+            bounds: RECT { right: 0, ..B },
+            pixels: vec![17; 64 * 64 * 4],
+        },
+        Image {
+            bounds: RECT { left: 0, ..B },
+            pixels: vec![199; 64 * 64 * 4],
+        },
+    ];
+    let view = view::View::new(hwnd, B, &screens)?;
+    let mut e = Editor::new(output::crop(&screens, B)?, VK_9)?;
+    e.begin(A)?;
+    e.finish(Z)?;
+    e.key(VK_8, false, false)?;
+    e.begin(POINT { x: -10, y: 20 })?;
+    e.finish(POINT { x: 10, y: 40 })?;
+    let mut s = Shot {
+        motion: false,
+        settling: None,
+        pressed: None,
+        editor: Some(e),
+        review: None,
+        screens,
+        bounds: B,
+        view,
+        drag: None,
+        selected: Some(B),
+    };
+    s.redraw()?;
+    let expected = s.final_image()?;
+    for x in 54..=74 {
+        let i = 4 * (128 * 12 + x);
+        assert_eq!(&expected.pixels[i..i + 4], &[0, 0, 0, 255]);
+    }
+    let actions = [
+        Action::Copy,
+        Action::Save,
+        Action::Pin,
+        Action::Hang,
+        Action::Ocr,
+    ];
+    for a in actions.into_iter().filter(controls::available) {
+        s.deliver(a, |_, image| {
+            assert_eq!(image.pixels, expected.pixels);
+            Ok(())
+        })?;
+    }
+    s.review = Some(ocr::Review::new(hwnd, expected)?);
+    s.selected = Some(RECT { left: -20, ..B });
+    let mut shot = Some(s);
+    assert!(!ocr::handle(hwnd, &mut shot, &mut None, &MSG::default()));
+    let mut s = shot.unwrap();
+    assert!(s.review.is_none());
+    assert!(s.redraw().is_err());
+    for a in actions.into_iter().filter(controls::available) {
+        assert!(s.deliver(a, |_, _| -> Result<()> { panic!() }).is_err());
+    }
+    drop(s);
+    unsafe {
+        DestroyWindow(hwnd)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "expected failure: stroke hit test skips segments"]
+fn review_sparse_pen_hit() -> Result<()> {
+    let mut e = Editor::new(sample(), VK_5)?;
+    e.begin(POINT { x: -40, y: 30 })?;
+    e.finish(POINT { x: 40, y: 30 })?;
+    e.key(VK_0, false, false)?;
+    e.begin(POINT { x: 0, y: 30 })?;
+    assert_eq!(e.selected, Some(0));
+    Ok(())
+}
+
 const B: RECT = RECT {
     left: -64,
     top: 12,
