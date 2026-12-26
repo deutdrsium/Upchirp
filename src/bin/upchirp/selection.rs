@@ -152,18 +152,23 @@ pub fn select_all(selected: Option<RECT>, p: POINT, d: RECT, screens: &[Image]) 
     })
 }
 
+pub(super) fn excluded(hwnd: HWND, overlay: HWND, rack: HWND) -> bool {
+    hwnd == overlay || hwnd == rack
+}
+
 // Keep the Z order and visible frame geometry of the frozen desktop. Never
 // query moving live windows while hovering over a still frame.
-pub fn windows(overlay: HWND, desktop: RECT) -> Vec<RECT> {
+pub fn windows(overlay: HWND, rack: HWND, desktop: RECT) -> Vec<RECT> {
     struct Search {
         overlay: HWND,
+        rack: HWND,
         desktop: RECT,
         frames: Vec<RECT>,
     }
     unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> windows::core::BOOL {
         unsafe {
             let search = &mut *(param.0 as *mut Search);
-            if hwnd == search.overlay
+            if excluded(hwnd, search.overlay, search.rack)
                 || hwnd == GetShellWindow()
                 || !IsWindowVisible(hwnd).as_bool()
                 || IsIconic(hwnd).as_bool()
@@ -204,6 +209,7 @@ pub fn windows(overlay: HWND, desktop: RECT) -> Vec<RECT> {
     }
     let mut search = Search {
         overlay,
+        rack,
         desktop,
         frames: Vec::new(),
     };

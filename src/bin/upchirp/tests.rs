@@ -150,10 +150,24 @@ fn desktop_limits_checked_before_capture() {
 fn window_hit_and_alt_taps(hwnd: HWND, s: &mut Shot) {
     let front = rect(-14, 1, -4, 20);
     let back = rect(-10, 0, 14, 28);
-    s.windows = vec![front, back];
+    let rack = HWND(1 as _);
+    let pin = HWND(2 as _);
+    let app = HWND(3 as _);
     let p = point(-8, 10);
-    assert_eq!(s.window_at(p), Some(front));
-    assert_eq!(s.window_at(point(-4, 10)), Some(back));
+    for (host, open) in [(HWND::default(), false), (rack, false), (rack, true)] {
+        let mut frames = vec![(hwnd, s.bounds)];
+        if open {
+            frames.push((host, rect(-16, 0, 16, 12)));
+        }
+        frames.extend([(pin, front), (app, back)]);
+        s.windows = frames
+            .into_iter()
+            .filter(|&(id, _)| !selection::excluded(id, hwnd, host))
+            .map(|(_, frame)| frame)
+            .collect();
+        assert_eq!(s.window_at(point(-4, 10)), Some(back));
+        assert_eq!(s.window_at(p), Some(front));
+    }
     assert_eq!(s.window_at(point(14, 10)), None);
     assert_eq!(s.window_at(point(1, 28)), None);
     let down = MSG {
