@@ -20,6 +20,9 @@ const CLOSE: u32 = WM_APP + 8;
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_NCHITTEST if paint::over_indicator(hwnd, l) => {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_CLOSE | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
                 let id = if msg == WM_CLOSE {

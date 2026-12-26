@@ -65,6 +65,18 @@ pub(super) fn image(dc: HDC, src: &Image, dst: RECT) {
     }
 }
 
+thread_local! {
+    static INDICATOR: std::cell::Cell<Option<(HWND, RECT)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn over_indicator(hwnd: HWND, point: LPARAM) -> bool {
+    INDICATOR.get().is_some_and(|(rack, r)| {
+        let x = point.0 as i16 as i32;
+        let y = (point.0 >> 16) as i16 as i32;
+        hwnd == rack && (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+    })
+}
+
 pub(super) struct Surface {
     dc: HDC,
     bitmap: HBITMAP,
@@ -74,6 +86,7 @@ pub(super) struct Surface {
     dpi: u32,
     dark: bool,
     painter: Rack,
+    page_key: (usize, usize),
 }
 
 impl Drop for Surface {
@@ -84,6 +97,38 @@ impl Drop for Surface {
             let _ = DeleteDC(self.dc);
         }
     }
+}
+
+#[test]
+fn page_uses_visible_capacity_and_resting_rope() -> Result<()> {
+    let mut board = Board::default();
+    board.rack = Some(rect(0, 0, 1080, 288));
+    board.dpi = 96;
+    board.items = (0..11)
+        .map(|_| {
+            Item::new(
+                Window(HWND::default()),
+                Image {
+                    bounds: rect(0, 0, 1, 1),
+                    pixels: vec![0; 4],
+                },
+            )
+        })
+        .collect();
+    board.count = board.items.len();
+    let mut surface = Surface::new((1080, 288), 96, false)?;
+    surface.update_page(&board);
+    let first = surface.painter.page.unwrap();
+    assert_eq!((first.current, first.total), (1, 3));
+    assert!(board.turn(-1));
+    surface.update_page(&board);
+    let last = surface.painter.page.unwrap();
+    assert_eq!((last.current, last.total), (3, 3));
+    assert!((last.rest_y - 52.72).abs() < 0.001);
+    board.count = 5;
+    surface.update_page(&board);
+    assert!(surface.painter.page.is_none());
+    Ok(())
 }
 
 #[test]
@@ -151,8 +196,35 @@ impl Surface {
                 dpi,
                 dark,
                 painter,
+                page_key: (0, 0),
             })
         }
+    }
+
+    fn update_page(&mut self, board: &Board) {
+        let visible = board.visible();
+        let key = (board.count, visible.start);
+        if self.page_key == key {
+            return;
+        }
+        self.page_key = key;
+        self.painter.page = if visible.len() == board.count {
+            None
+        } else {
+            // Query the first page because the last page can be partially filled.
+            let mut first = Board::default();
+            first.rack = board.rack;
+            first.dpi = board.dpi;
+            first.count = board.count;
+            let capacity = first.visible().len();
+            let mut resting = Motion::default();
+            resting.sync(board, false, Instant::now());
+            Some(Page {
+                current: visible.start / capacity + 1,
+                total: board.count.div_ceil(capacity),
+                rest_y: resting.frame.nodes.iter().map(|p| p.1).fold(0., f64::max) as f32,
+            })
+        };
     }
 
     pub fn present(
@@ -171,12 +243,14 @@ impl Surface {
             *cache = Some(Self::new(size(bounds), dpi, dark)?);
         }
         let s = cache.as_mut().unwrap();
+        s.update_page(board);
         let frame = &motion.frame;
         let max_y = frame
             .nodes
             .iter()
             .map(|p| p.1)
             .chain(frame.cards.iter().map(|c| c.y))
+            .chain(s.painter.page.map(|p| p.rest_y as f64))
             .fold(34., f64::max);
         let needed = (((max_y + 170.) * board.scale()).ceil() as i32).min(s.bounds.1);
         s.height = if motion.active() {
@@ -196,9 +270,23 @@ impl Surface {
             if e.code() != D2DERR_RECREATE_TARGET {
                 return Err(e);
             }
+            let page = s.painter.page;
             s.painter = Rack::new(dpi, dark)?;
+            s.painter.page = page;
             s.painter.draw(s.dc, client, frame, source)?;
         }
+        INDICATOR.set(s.painter.indicator_bounds().map(|r| {
+            let scale = board.scale() as f32;
+            (
+                hwnd,
+                RECT {
+                    left: bounds.left + (r.left * scale).floor() as i32,
+                    top: bounds.top + (r.top * scale).floor() as i32,
+                    right: bounds.left + (r.right * scale).ceil() as i32,
+                    bottom: bounds.top + (r.bottom * scale).ceil() as i32,
+                },
+            )
+        }));
         unsafe {
             UpdateLayeredWindow(
                 hwnd,
