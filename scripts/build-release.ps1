@@ -1,11 +1,11 @@
-param([ValidateSet('base', 'pin')][string]$Variant = 'base')
+param([ValidateSet('base', 'pin', 'ocr', 'pin+ocr')][string]$Variant = 'base')
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $target = Join-Path $root "target\build-$Variant"
 $dist = Join-Path $root "target\dist\$Variant"
 $features = @('--no-default-features')
-if ($Variant -eq 'pin') { $features += @('--features', 'pin') }
+if ($Variant -ne 'base') { $features += @('--features', $Variant.ToLowerInvariant().Replace('+', ',')) }
 $names = 'upchirp.exe', 'upchirp-bench.exe'
 $previous = $env:CARGO_ENCODED_RUSTFLAGS
 
@@ -34,12 +34,14 @@ try {
     $files = foreach ($name in $names) {
         $file = Join-Path $target "$triple\release\$name"
         $bytes = [IO.File]::ReadAllBytes($file)
+        $ocrEngine = $false
         # UTF-16LE strings can begin at either byte offset in a PE file.
         foreach ($text in @(
             [Text.Encoding]::UTF8.GetString($bytes)
             [Text.Encoding]::Unicode.GetString($bytes)
             [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1)
         )) {
+            if ($text.Contains('Windows.Media.Ocr.OcrEngine')) { $ocrEngine = $true }
             $text = $text.Replace('/', '\')
             if ($text -match 'Upchrip|[a-z]:\\(?!\\)|\\Users\\') {
                 throw "Private path or obsolete project name in $name."
@@ -51,6 +53,9 @@ try {
                     throw "Local path in $name."
                 }
             }
+        }
+        if ($name -eq 'upchirp.exe' -and $ocrEngine -ne ($Variant -match 'ocr$')) {
+            throw "Unexpected OCR engine linkage for $Variant."
         }
         $file
     }

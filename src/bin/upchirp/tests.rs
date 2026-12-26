@@ -157,12 +157,42 @@ fn hidden_swap_chain_cancel_retry_and_release() -> Result<()> {
         view.draw(None)?;
         view.draw(Some(b))?;
         let mut shot = Some(Shot {
+            #[cfg(feature = "ocr")]
+            review: None,
             screens,
             bounds: b,
             view,
             drag: None,
             selected: Some(b),
         });
+        #[cfg(feature = "ocr")]
+        {
+            let mut last = None;
+            let mut key = MSG {
+                hwnd,
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_O.0 as usize),
+                ..Default::default()
+            };
+            shot.as_mut().unwrap().drag = Some(Drag::begin(point(0, 0), None, false));
+            assert!(!ocr::handle(hwnd, &mut shot, &mut last, &key));
+            shot.as_mut().unwrap().drag = None;
+            let review = || ocr::Review::new(hwnd, solid(b, 70));
+            shot.as_mut().unwrap().review = Some(review()?);
+            shot.as_mut().unwrap().selected = Some(rect(0, 0, 1, 1));
+            key.wParam = WPARAM(VK_RETURN.0 as usize);
+            assert!(!ocr::handle(hwnd, &mut shot, &mut last, &key));
+            assert!(shot.as_ref().unwrap().review.is_none());
+            shot.as_mut().unwrap().selected = Some(b);
+            shot.as_mut().unwrap().review = Some(review()?);
+            key.wParam = WPARAM(VK_ESCAPE.0 as usize);
+            assert!(ocr::handle(hwnd, &mut shot, &mut last, &key));
+            assert!(shot.as_ref().unwrap().review.is_none());
+            assert_eq!(last, None);
+            if !retry {
+                shot.as_mut().unwrap().review = Some(review()?);
+            }
+        }
         if retry {
             let mut last = None;
             assert!(complete(hwnd, &mut shot, &mut last, Err(E_ACCESSDENIED.into())).is_err());

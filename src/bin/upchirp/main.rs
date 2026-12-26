@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+#[cfg(feature = "ocr")]
+mod ocr;
 mod output;
 #[cfg(feature = "pin")]
 mod pin;
@@ -59,6 +61,8 @@ fn dimensions(b: RECT) -> Result<(usize, usize)> {
 use selection::Drag;
 
 struct Shot {
+    #[cfg(feature = "ocr")]
+    review: Option<ocr::Review>,
     screens: Vec<Image>,
     bounds: RECT,
     view: view::View,
@@ -113,6 +117,8 @@ impl Shot {
         }
         let view = view::View::new(hwnd, bounds, &screens)?;
         Ok(Self {
+            #[cfg(feature = "ocr")]
+            review: None,
             screens,
             bounds,
             view,
@@ -318,6 +324,10 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
             _ => {}
         }
         pending(hwnd, &mut shot, icon)?;
+        #[cfg(feature = "ocr")]
+        if ocr::handle(hwnd, &mut shot, &mut last, &msg) {
+            continue;
+        }
         #[cfg(feature = "pin")]
         if pins.handle(&msg, shot.is_some()) {
             continue;
@@ -470,7 +480,16 @@ fn run() -> Result<()> {
     }
 }
 fn main() {
+    #[cfg(feature = "ocr")]
+    let apartment = unsafe {
+        use windows::Win32::System::WinRT::*;
+        RoInitialize(RO_INIT_SINGLETHREADED)
+    };
     if run().is_err() {
         alert(None, w!("Upchirp 无法运行。"));
+    }
+    #[cfg(feature = "ocr")]
+    if apartment.is_ok() {
+        unsafe { windows::Win32::System::WinRT::RoUninitialize() };
     }
 }

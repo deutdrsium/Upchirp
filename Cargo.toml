@@ -6,8 +6,10 @@ license = "AGPL-3.0-only"
 
 [features]
 pin = []
+ocr = ["dep:upchirp-ocr", "windows/ApplicationModel_DataTransfer"]
 
 [dependencies]
+upchirp-ocr = { path = "modules/ocr", optional = true }
 png = "0.18"
 
 [dependencies.windows]
