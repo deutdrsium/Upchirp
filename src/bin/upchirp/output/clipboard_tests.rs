@@ -1,7 +1,14 @@
 #![allow(non_snake_case)]
 use super::*;
 use std::cell::RefCell;
-use windows::Win32::{Foundation, System::Memory};
+use windows::Win32::System::Memory;
+
+// GlobalFree succeeds on NULL, which windows 0.62 projects as an error.
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    #[link_name = "GlobalFree"]
+    fn raw_global_free(handle: HGLOBAL) -> HGLOBAL;
+}
 
 #[derive(Default)]
 struct Clipboard {
@@ -9,6 +16,7 @@ struct Clipboard {
     fail: &'static str,
     busy: usize,
     owned: Vec<HGLOBAL>,
+    freed: Vec<HGLOBAL>,
     accepted: Vec<HGLOBAL>,
 }
 thread_local! { static STATE: RefCell<Clipboard> = RefCell::default(); }
@@ -54,9 +62,18 @@ pub(super) unsafe fn GlobalFree(handle: Option<HGLOBAL>) -> Result<()> {
     let h = handle.unwrap();
     STATE.with_borrow_mut(|s| {
         let i = s.owned.iter().position(|&item| item == h).unwrap();
+        assert!(unsafe { raw_global_free(h) }.0.is_null());
         s.owned.remove(i);
+        s.freed.push(h);
     });
-    unsafe { Foundation::GlobalFree(Some(h)).map(|_| ()) }
+    Ok(())
+}
+
+pub(super) fn assert_freed_once(handle: HGLOBAL) {
+    STATE.with_borrow(|s| {
+        assert!(s.owned.is_empty());
+        assert_eq!(s.freed, [handle]);
+    });
 }
 
 pub(super) fn OpenClipboard(_: Option<HWND>) -> Result<()> {
@@ -173,7 +190,7 @@ fn protected_copy() {
                     );
                 }
                 let _ = GlobalUnlock(h);
-                let _ = Foundation::GlobalFree(Some(h));
+                assert!(raw_global_free(h).0.is_null());
             }
         }
     }

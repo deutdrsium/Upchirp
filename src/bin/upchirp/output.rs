@@ -243,7 +243,7 @@ mod tests {
             );
             let _ = GlobalUnlock(handle);
             drop(memory);
-            assert_eq!(GlobalSize(handle), 0);
+            clipboard_tests::assert_freed_once(handle);
         }
     }
 
