@@ -210,3 +210,6 @@ fn accuracy() {
     }
     assert!(failures.is_empty(), "full text mismatches: {failures:?}");
 }
+
+#[path = "synthetic/interpolation.rs"]
+mod interpolation;
