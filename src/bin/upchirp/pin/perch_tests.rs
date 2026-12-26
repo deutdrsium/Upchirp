@@ -32,20 +32,13 @@ fn sample(id: u64) -> Image {
                         0x0d1014
                     }
                 }
-                3 => {
+                _ => {
                     if y > 84. - (x / 28.).sin() * 11. {
                         0x2d434b
                     } else if y > 26. + (x - 92.).abs() * 0.8 && y > 40. - (x - 34.).abs() {
                         0x4c6a75
                     } else {
                         0xa9c4cf
-                    }
-                }
-                _ => {
-                    if (20. ..135.).contains(&x) && (y + x * 0.52 - 89.).abs() < 1.5 {
-                        0x28516e
-                    } else {
-                        0xffffff
                     }
                 }
             };
@@ -56,6 +49,91 @@ fn sample(id: u64) -> Image {
         bounds: rect(0, 0, 600, 384),
         pixels,
     }
+}
+
+fn thin_lines() -> Image {
+    let mut pixels = Vec::with_capacity(3840 * 2160 * 4);
+    for y in 0..2160 {
+        for x in 0..3840 {
+            let ink = match x / 960 {
+                0 => x % 2 == 0,
+                1 => y % 4 == 0,
+                2 => (x + y) % 8 == 0,
+                _ => (x + 2 * y) % 97 == 0,
+            };
+            pixels.extend(if ink { [0; 4] } else { [255; 4] });
+        }
+    }
+    Image {
+        bounds: rect(0, 0, 3840, 2160),
+        pixels,
+    }
+}
+
+fn offscreen(w: i32, h: i32, draw: impl FnOnce(HDC, RECT) -> Result<()>) -> Result<Vec<u8>> {
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        let dib = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        let old = SelectObject(dc, dib.into());
+        let result = draw(dc, rect(0, 0, w, h));
+        GdiFlush().ok()?;
+        let data = std::slice::from_raw_parts(bits.cast::<u8>(), (w * h * 4) as usize).to_vec();
+        SelectObject(dc, old);
+        DeleteObject(dib.into()).ok()?;
+        DeleteDC(dc).ok()?;
+        result?;
+        Ok(data)
+    }
+}
+
+#[test]
+#[ignore = "manual release timing"]
+fn rack_six_4k() -> Result<()> {
+    use std::time::Instant;
+    let nodes = std::array::from_fn(|i| (i as f64 * 20., 64.));
+    let cards = (0..6)
+        .map(|i| CardPose {
+            id: i,
+            x: 160. + 320. * i as f64,
+            y: 64.,
+            angle: 0.08,
+            phase: Phase::Perched,
+            progress: 1.,
+        })
+        .collect();
+    let frame = RackFrame { nodes, cards };
+    let images: Vec<_> = (0..6).map(|_| thin_lines()).collect();
+    let mut rack = Rack::new(192, false)?;
+    offscreen(3840, 420, |dc, r| {
+        let start = Instant::now();
+        rack.draw(dc, r, &frame, |id| images.get(id as usize))?;
+        let cold = start.elapsed();
+        let mut times = Vec::with_capacity(120);
+        for _ in 0..120 {
+            let start = Instant::now();
+            rack.draw(dc, r, &frame, |_| panic!("cache miss"))?;
+            times.push(start.elapsed());
+        }
+        times.sort_unstable();
+        println!(
+            "first {cold:?}, cached median {:?}, p95 {:?}",
+            times[60], times[113]
+        );
+        Ok(())
+    })?;
+    Ok(())
 }
 
 #[test]
@@ -85,39 +163,22 @@ fn rack_offscreen() -> Result<()> {
         })
         .collect();
     let frame = RackFrame { nodes, cards };
-    let images = [1, 2, 3, 4].map(sample);
+    let images = [sample(1), sample(2), sample(3), thin_lines()];
     for (dark, name, background) in [(false, "light", 0xb9c6cbu32), (true, "dark", 0x20282d)] {
         for scale in [1, 2] {
             let dpi = 96 * scale as u32;
             let (w, h) = (860 * scale, 210 * scale);
             let mut rack = Rack::new(dpi, dark)?;
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits = std::ptr::null_mut();
-            let mut data = unsafe {
-                let dc = CreateCompatibleDC(None);
-                let dib = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
-                let old = SelectObject(dc, dib.into());
-                let client = rect(0, 0, w, h);
+            let mut data = offscreen(w, h, |dc, client| {
                 rack.draw(dc, client, &frame, |id| images.get(id as usize - 1))?;
-                rack.draw(dc, client, &frame, |_| panic!("cached card reloaded"))?;
-                GdiFlush().ok()?;
-                let data =
-                    std::slice::from_raw_parts(bits.cast::<u8>(), (w * h * 4) as usize).to_vec();
-                SelectObject(dc, old);
-                DeleteObject(dib.into()).ok()?;
-                DeleteDC(dc).ok()?;
-                data
-            };
+                rack.draw(dc, client, &frame, |_| panic!("cached card reloaded"))
+            })?;
+            for (x, expected) in [(643, 128), (666, 191), (711, 223)] {
+                for y in 87..137 {
+                    let index = ((y * w + x) * scale * 4) as usize;
+                    assert!(data[index].abs_diff(expected) <= 1);
+                }
+            }
             assert_eq!(data[3], 0);
             let at = |x: i32, y: i32| data[((y * w + x) * scale * 4 + 3) as usize];
             assert!(at(151, 56) > 0);

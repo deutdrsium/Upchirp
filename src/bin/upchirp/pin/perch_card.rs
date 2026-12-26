@@ -44,6 +44,32 @@ pub(super) fn shadow(t: &ID2D1RenderTarget, h: &Theme, dpi: f32) -> Result<ID2D1
     }
 }
 
+// Fuse repeated 2x2 box reductions into one pass, rounding only once.
+// Keep the crop centered when an edge has an incomplete block.
+fn reduce(pixels: &[u8], w: usize, height: usize, block: usize) -> Vec<u8> {
+    let stride = w * 4;
+    let left = (w % block / 2) * 4;
+    let top = height % block / 2;
+    let count = (block * block) as u32;
+    let mut out = Vec::with_capacity((w / block) * (height / block) * 4);
+    for rows in pixels[top * stride..].chunks_exact(block * stride) {
+        for x in 0..w / block {
+            let start = left + x * block * 4;
+            let mut sum = [count / 2; 3];
+            for row in rows.chunks_exact(stride) {
+                for pixel in row[start..start + block * 4].chunks_exact(4) {
+                    for c in 0..3 {
+                        sum[c] += pixel[c] as u32;
+                    }
+                }
+            }
+            out.extend(sum.map(|v| (v / count) as u8));
+            out.push(255);
+        }
+    }
+    out
+}
+
 pub(super) fn card(
     t: &ID2D1RenderTarget,
     h: &Theme,
@@ -74,6 +100,16 @@ pub(super) fn card(
         bottom: frame.bottom - h.border,
     };
     let (dw, dh) = (dst.right - dst.left, dst.bottom - dst.top);
+    let (mut dpi_x, mut dpi_y) = (0., 0.);
+    unsafe { t.GetDpi(&mut dpi_x, &mut dpi_y) };
+    let ratio = (w as f32 / dw / dpi_x).min(height as f32 / dh / dpi_y) * 96.;
+    let mut block = 1;
+    while ratio >= block as f32 * std::f32::consts::SQRT_2 {
+        block *= 2;
+    }
+    let reduced = (block > 1).then(|| reduce(&image.pixels, w, height, block));
+    let pixels = reduced.as_deref().unwrap_or(&image.pixels);
+    let (w, height) = (w / block, height / block);
     let scale = (w as f32 / dw).min(height as f32 / dh);
     let left = (w as f32 - dw * scale) / 2.;
     let top = (height as f32 - dh * scale) / 2.;
@@ -89,7 +125,7 @@ pub(super) fn card(
                 width: w as u32,
                 height: height as u32,
             },
-            Some(image.pixels.as_ptr().cast()),
+            Some(pixels.as_ptr().cast()),
             w as u32 * 4,
             &D2D1_BITMAP_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {

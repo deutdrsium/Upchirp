@@ -280,17 +280,20 @@ impl Rack {
             }
         };
         unsafe {
-            transform(t, x, y, p.angle as f32, 1., (0., 0.));
-            b.SetColor(&color(h.rope));
-            for x in [-h.thread_x, h.thread_x] {
-                t.DrawLine(point!(0., 0.), point!(x, h.top), b, h.thread_width, None);
-            }
             if fade < 1.
                 && let Some(bitmap) = self.images.get(&p.id)
             {
+                transform(t, x, y, p.angle as f32, 1., (0., -h.drop * fade));
+                b.SetColor(&D2D1_COLOR_F {
+                    a: 1. - fade,
+                    ..color(h.rope)
+                });
+                for x in [-h.thread_x, h.thread_x] {
+                    t.DrawLine(point!(0., 0.), point!(x, h.top), b, h.thread_width, None);
+                }
                 let pad = h.blur * 1.5;
                 let right = h.width / 2. + pad;
-                let top = h.top + h.drop * fade - pad + h.offset;
+                let top = h.top - pad + h.offset;
                 let dst = D2D_RECT_F {
                     left: -right,
                     top,
