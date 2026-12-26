@@ -126,6 +126,7 @@ pub struct Document {
     marks: Vec<Mark>,
     undo: Vec<Change>,
     redo: Vec<Change>,
+    cache: Option<render::Cache>,
 }
 
 impl Document {
@@ -145,6 +146,7 @@ impl Document {
             marks: vec![],
             undo: vec![],
             redo: vec![],
+            cache: None,
         })
     }
 
@@ -170,6 +172,7 @@ impl Document {
         &self.marks
     }
     fn commit(&mut self, change: Change) {
+        self.cache = None;
         self.undo.push(change.apply(&mut self.marks));
         self.redo.clear();
     }
@@ -208,6 +211,7 @@ impl Document {
         let Some(c) = self.undo.pop() else {
             return false;
         };
+        self.cache = None;
         self.redo.push(c.apply(&mut self.marks));
         true
     }
@@ -215,6 +219,7 @@ impl Document {
         let Some(c) = self.redo.pop() else {
             return false;
         };
+        self.cache = None;
         self.undo.push(c.apply(&mut self.marks));
         true
     }

@@ -132,7 +132,7 @@ fn native_shapes_and_chinese_text_are_clipped() -> Result<()> {
         },
     ] {
         let out = doc.preview(Some(&mark))?;
-        assert!(out.chunks_exact(4).filter(|v| v[2] > 100).count() > 50);
+        assert!(out.as_chunks::<4>().0.iter().filter(|v| v[2] > 100).count() > 50);
         for y in 0..40 {
             for x in 0..80 {
                 if x >= 64 || y >= 35 {

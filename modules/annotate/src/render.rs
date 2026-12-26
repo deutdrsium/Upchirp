@@ -12,7 +12,132 @@ use windows::{
     },
     core::w,
 };
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
+
+pub(super) struct Cache {
+    target: ID2D1RenderTarget,
+    bitmap: ID2D1Bitmap,
+    brush: ID2D1SolidColorBrush,
+    prefix: usize,
+}
+
+impl Document {
+    /// Draw inside the caller's BeginDraw/EndDraw at 96 DPI. On error discard the frame.
+    /// A draft replaces the indexed mark, or appends when index == marks().len().
+    pub fn draw_preview(
+        &mut self,
+        target: &ID2D1RenderTarget,
+        origin: POINT,
+        draft: Option<(usize, &Mark)>,
+    ) -> Result<()> {
+        let len = self.marks.len();
+        let prefix = draft.map_or(len, |(i, _)| i);
+        if prefix > len || draft.is_some_and(|(_, m)| !m.valid()) {
+            return Err(E_INVALIDARG.into());
+        }
+        // Changing a mosaic or its masked input changes background samples, even outside the draft.
+        let resample = draft.is_some_and(|(_, m)| {
+            matches!(m, Mark::Mosaic(..))
+                || (prefix < len || matches!(m, Mark::Redact(..)))
+                    && self.marks.iter().any(|v| matches!(v, Mark::Mosaic(..)))
+        });
+        let size = D2D_SIZE_U {
+            width: (self.bounds.right - self.bounds.left) as u32,
+            height: (self.bounds.bottom - self.bounds.top) as u32,
+        };
+        let bitmap = |data: &[u8]| unsafe {
+            target.CreateBitmap(
+                size,
+                Some(data.as_ptr().cast()),
+                size.width * 4,
+                &D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.,
+                    dpiY: 96.,
+                },
+            )
+        };
+        let sampled = if let Some((i, m)) = draft.filter(|_| resample) {
+            let pixels = if i == len {
+                self.preview(Some(m))?
+            } else {
+                self.preview_replace(i, m)?
+            };
+            Some(bitmap(&pixels)?)
+        } else {
+            None
+        };
+        if sampled.is_none()
+            && !self
+                .cache
+                .as_ref()
+                .is_some_and(|c| c.target == *target && c.prefix == prefix)
+        {
+            self.cache = None;
+            let pixels = flatten(self, self.marks[..prefix].iter())?;
+            self.cache = Some(Cache {
+                target: target.clone(),
+                prefix,
+                bitmap: bitmap(&pixels)?,
+                brush: unsafe { target.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)? },
+            });
+        }
+        let bounds = D2D_RECT_F {
+            left: 0.,
+            top: 0.,
+            right: size.width as f32,
+            bottom: size.height as f32,
+        };
+        unsafe {
+            let mut saved = Matrix3x2::default();
+            target.GetTransform(&mut saved);
+            target.SetTransform(&Matrix3x2::translation(origin.x as f32, origin.y as f32));
+            target.PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_ALIASED);
+            let result = (|| {
+                let image = sampled
+                    .as_ref()
+                    .or_else(|| self.cache.as_ref().map(|c| &c.bitmap))
+                    .ok_or(windows::Win32::Foundation::E_FAIL)?;
+                target.DrawBitmap(
+                    image,
+                    Some(&bounds),
+                    1.,
+                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                );
+                if !resample && let Some((i, m)) = draft {
+                    let brush = &self.cache.as_ref().unwrap().brush;
+                    let tail = std::iter::once(m).chain(self.marks.iter().skip(i + 1));
+                    for mark in tail.clone() {
+                        paint(target, brush, mark)?;
+                    }
+                    for mark in self.marks[..i].iter().chain(tail) {
+                        if let Mark::Redact(r, color) = mark {
+                            brush.SetColor(&rgba(*color));
+                            target.FillRectangle(&rect(*r), brush);
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            target.PopAxisAlignedClip();
+            target.SetTransform(&saved);
+            result
+        }
+    }
+}
+
+fn rgba(color: Rgb) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: color.0 as f32 / 255.,
+        g: color.1 as f32 / 255.,
+        b: color.2 as f32 / 255.,
+        a: 1.,
+    }
+}
 
 pub(super) fn flatten<'a>(
     doc: &Document,
@@ -59,8 +184,9 @@ pub(super) fn flatten<'a>(
                         let count = ((bottom - y) * (right - x)) as u64;
                         let mut sum = [0u64; 3];
                         for row in y..bottom {
-                            for p in
-                                pixels[4 * (row * w + x)..4 * (row * w + right)].chunks_exact(4)
+                            for p in pixels[4 * (row * w + x)..4 * (row * w + right)]
+                                .as_chunks::<4>()
+                                .0
                             {
                                 for c in 0..3 {
                                     sum[c] += p[c] as u64;
@@ -69,8 +195,9 @@ pub(super) fn flatten<'a>(
                         }
                         let avg = sum.map(|v| (v / count) as u8);
                         for row in y..bottom {
-                            for p in
-                                pixels[4 * (row * w + x)..4 * (row * w + right)].chunks_exact_mut(4)
+                            for p in pixels[4 * (row * w + x)..4 * (row * w + right)]
+                                .as_chunks_mut::<4>()
+                                .0
                             {
                                 p[..3].copy_from_slice(&avg);
                             }
@@ -131,22 +258,6 @@ fn draw<'a>(
         let brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
         rt.BeginDraw();
         for mark in marks {
-            let color = match mark {
-                Mark::Redact(..) | Mark::Mosaic(..) => continue,
-                Mark::Text { color, .. } => *color,
-                Mark::Line(_, _, s)
-                | Mark::Arrow(_, _, s)
-                | Mark::Ellipse(_, s)
-                | Mark::Rectangle(_, s)
-                | Mark::Pen(_, s)
-                | Mark::Highlight(_, s) => s.color,
-            };
-            brush.SetColor(&D2D1_COLOR_F {
-                r: color.0 as f32 / 255.,
-                g: color.1 as f32 / 255.,
-                b: color.2 as f32 / 255.,
-                a: 1.,
-            });
             paint(&rt, &brush, mark)?;
         }
         rt.EndDraw(None, None)?;
@@ -173,6 +284,17 @@ fn rect(r: RECT) -> D2D_RECT_F {
 fn paint(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, mark: &Mark) -> Result<()> {
     use Mark::*;
     unsafe {
+        let color = match mark {
+            Redact(..) | Mosaic(..) => return Ok(()),
+            Text { color, .. } => *color,
+            Line(_, _, s)
+            | Arrow(_, _, s)
+            | Ellipse(_, s)
+            | Rectangle(_, s)
+            | Pen(_, s)
+            | Highlight(_, s) => s.color,
+        };
+        brush.SetColor(&rgba(color));
         let dot = |point, width: f32| {
             rt.FillEllipse(
                 &D2D1_ELLIPSE {
