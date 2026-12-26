@@ -141,10 +141,10 @@ impl Shot {
             Ok(())
         })
     }
-    fn freeze(hwnd: HWND, prefs: &Preferences) -> Result<Self> {
+    fn freeze(hwnd: HWND, rack: HWND, prefs: &Preferences) -> Result<Self> {
         let monitors = monitors()?;
         let bounds = desktop(&monitors)?;
-        let windows = selection::windows(hwnd, bounds);
+        let windows = selection::windows(hwnd, rack, bounds);
         let mut frames = Vec::new();
         for monitor in monitors {
             frames.push(
@@ -538,7 +538,11 @@ fn events(hwnd: HWND, icon: &mut NOTIFYICONDATAW, host: &mut settings::Host) -> 
         {
             host.dismiss();
             intent = requested.unwrap_or(Feature::Capture);
-            match Shot::freeze(hwnd, &host.prefs).and_then(|mut s| {
+            #[cfg(feature = "pin")]
+            let rack = pins.rack_hwnd();
+            #[cfg(not(feature = "pin"))]
+            let rack = HWND::default();
+            match Shot::freeze(hwnd, rack, &host.prefs).and_then(|mut s| {
                 if win_mouse::aborted() || cancelled() {
                     return Err(E_ABORT.into());
                 }

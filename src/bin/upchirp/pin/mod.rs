@@ -272,6 +272,9 @@ impl Pins {
             _ => false,
         }
     }
+    pub fn rack_hwnd(&self) -> HWND {
+        self.rack.0
+    }
     pub fn down(&self) -> bool {
         self.board.visible_rack().is_some() && !self.motion.closing
     }
@@ -734,6 +737,12 @@ fn closing_and_dropping_release_hidden_windows() -> Result<()> {
         board: Board::default(),
         drag: None,
     };
+    let rack = pins.rack_hwnd();
+    assert!(!unsafe { IsWindowVisible(rack) }.as_bool());
+    let style = unsafe { GetWindowLongW(rack, GWL_EXSTYLE) } as u32;
+    assert_ne!(style & WS_EX_LAYERED.0, 0);
+    assert_ne!(style & WS_EX_TOPMOST.0, 0);
+    assert_eq!(style & WS_EX_TRANSPARENT.0, 0);
     pins.board.rack = Some(rect(-1080, 0, 1080, 288));
     for _ in 0..11 {
         pins.board.hang(Item::new(
