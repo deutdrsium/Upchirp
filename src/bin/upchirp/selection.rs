@@ -152,12 +152,13 @@ pub fn select_all(selected: Option<RECT>, p: POINT, d: RECT, screens: &[Image]) 
     })
 }
 
-// Enumerate top-level geometry only, on explicit request. Stop at the first match in Z order.
-pub fn window_at(overlay: HWND, p: POINT, desktop: RECT) -> Option<RECT> {
+// Keep the Z order and visible frame geometry of the frozen desktop. Never
+// query moving live windows while hovering over a still frame.
+pub fn windows(overlay: HWND, desktop: RECT) -> Vec<RECT> {
     struct Search {
         overlay: HWND,
-        p: POINT,
-        found: Option<RECT>,
+        desktop: RECT,
+        frames: Vec<RECT>,
     }
     unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> windows::core::BOOL {
         unsafe {
@@ -171,7 +172,7 @@ pub fn window_at(overlay: HWND, p: POINT, desktop: RECT) -> Option<RECT> {
                 return true.into();
             }
             let mut r = RECT::default();
-            if GetWindowRect(hwnd, &mut r).is_err() || !contains(r, search.p) {
+            if GetWindowRect(hwnd, &mut r).is_err() || intersect(r, search.desktop).is_none() {
                 return true.into();
             }
             let mut cloaked = 0u32;
@@ -195,20 +196,92 @@ pub fn window_at(overlay: HWND, p: POINT, desktop: RECT) -> Option<RECT> {
             {
                 r = frame;
             }
-            if !contains(r, search.p) {
-                return true.into();
+            if let Some(r) = intersect(r, search.desktop) {
+                search.frames.push(r);
             }
-            search.found = Some(r);
-            false.into()
+            true.into()
         }
     }
     let mut search = Search {
         overlay,
-        p,
-        found: None,
+        desktop,
+        frames: Vec::new(),
     };
     unsafe {
-        let _ = EnumWindows(Some(visit), LPARAM(&mut search as *mut _ as isize));
+        if EnumWindows(Some(visit), LPARAM(&mut search as *mut _ as isize)).is_err() {
+            return Vec::new();
+        }
     }
-    intersect(search.found?, desktop)
+    search.frames
+}
+
+impl Shot {
+    pub fn window_at(&self, p: POINT) -> Option<RECT> {
+        if !self.screens.iter().any(|s| contains(s.bounds, p)) {
+            return None;
+        }
+        self.windows.iter().copied().find(|&r| contains(r, p))
+    }
+    fn can_pick(&self) -> bool {
+        #[cfg(feature = "annotate")]
+        if self.editor.is_some() {
+            return false;
+        }
+        #[cfg(feature = "ocr")]
+        if self.review.is_some() {
+            return false;
+        }
+        self.drag.is_none() && self.pressed.is_none()
+    }
+    pub fn pick(&mut self, hwnd: HWND, p: POINT) {
+        if !self.can_pick() {
+            return;
+        }
+        self.selected = self.window_at(p);
+        self.picking = self.selected.is_some();
+        self.view.ui.sample_pointer(p, &self.screens);
+        self.phase(hwnd, Phase::Settled);
+        self.hover();
+    }
+    pub fn alt_key(&mut self, msg: &MSG, plain: impl FnOnce() -> bool) -> bool {
+        let down = matches!(msg.message, WM_SYSKEYDOWN | WM_KEYDOWN);
+        if (down || matches!(msg.message, WM_SYSKEYUP | WM_KEYUP))
+            && matches!(
+                VIRTUAL_KEY(msg.wParam.0 as u16),
+                VK_MENU | VK_LMENU | VK_RMENU
+            )
+        {
+            if down {
+                if msg.lParam.0 & (1 << 30) == 0 {
+                    self.alt = self.can_pick() && plain();
+                }
+            } else if std::mem::take(&mut self.alt) && self.can_pick() && plain() {
+                if self.picking {
+                    self.picking = false;
+                    self.selected = None;
+                    self.phase(msg.hwnd, Phase::Settled);
+                } else {
+                    self.pick(msg.hwnd, msg.pt);
+                }
+            }
+            return true;
+        }
+        if down
+            || matches!(
+                msg.message,
+                WM_LBUTTONDOWN
+                    | WM_RBUTTONDOWN
+                    | WM_MBUTTONDOWN
+                    | WM_XBUTTONDOWN
+                    | WM_MOUSEWHEEL
+                    | WM_MOUSEHWHEEL
+                    | WM_HOTKEY
+                    | LOST
+                    | WM_IME_STARTCOMPOSITION
+            )
+        {
+            self.alt = false;
+        }
+        false
+    }
 }

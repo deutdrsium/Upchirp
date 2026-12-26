@@ -147,6 +147,89 @@ fn desktop_limits_checked_before_capture() {
     assert!(desktop(&[]).is_err());
 }
 
+fn window_hit_and_alt_taps(hwnd: HWND, s: &mut Shot) {
+    let front = rect(-14, 1, -4, 20);
+    let back = rect(-10, 0, 14, 28);
+    s.windows = vec![front, back];
+    let p = point(-8, 10);
+    assert_eq!(s.window_at(p), Some(front));
+    assert_eq!(s.window_at(point(-4, 10)), Some(back));
+    assert_eq!(s.window_at(point(14, 10)), None);
+    assert_eq!(s.window_at(point(1, 28)), None);
+    let down = MSG {
+        hwnd,
+        message: WM_SYSKEYDOWN,
+        wParam: WPARAM(VK_MENU.0 as usize),
+        pt: p,
+        ..Default::default()
+    };
+    let up = MSG {
+        message: WM_SYSKEYUP,
+        ..down
+    };
+    let repeated = MSG {
+        lParam: LPARAM(1 << 30),
+        ..down
+    };
+    s.selected = None;
+    // A carried Alt (including any repeats) cannot toggle the new shot.
+    assert!(s.alt_key(&repeated, || true));
+    assert!(s.alt_key(&up, || true));
+    assert!(!s.picking);
+    for other in [
+        WM_SYSKEYDOWN,
+        WM_LBUTTONDOWN,
+        WM_MOUSEWHEEL,
+        LOST,
+        WM_IME_STARTCOMPOSITION,
+    ] {
+        assert!(s.alt_key(&down, || true));
+        assert!(!s.alt_key(
+            &MSG {
+                message: other,
+                wParam: WPARAM(VK_TAB.0 as usize),
+                ..down
+            },
+            || true
+        ));
+        s.alt_key(&up, || true);
+        assert_eq!(s.selected, None);
+    }
+    s.alt_key(&down, || false);
+    s.alt_key(&up, || true);
+    assert!(!s.picking);
+    s.alt_key(&down, || true);
+    s.alt_key(&repeated, || true);
+    assert_eq!(s.selected, None);
+    s.alt_key(&up, || true);
+    assert!(s.picking);
+    assert_eq!(s.selected, Some(front));
+    s.pick(hwnd, point(1, 10));
+    assert_eq!(s.selected, Some(back));
+    assert_eq!(s.final_image().unwrap().bounds, back);
+    s.alt_key(&down, || true);
+    s.alt_key(&up, || true);
+    assert!(!s.picking);
+    assert_eq!(s.selected, None);
+    // Alt+click after the long hold consumes the tap, including its release.
+    s.alt_key(&down, || true);
+    s.alt_key(
+        &MSG {
+            message: WM_LBUTTONDOWN,
+            ..down
+        },
+        || true,
+    );
+    s.pick(hwnd, p);
+    s.alt_key(&up, || true);
+    assert!(s.picking);
+    assert_eq!(s.selected, Some(front));
+    s.pick(hwnd, point(15, 31));
+    assert!(!s.picking);
+    assert_eq!(s.selected, None);
+    s.selected = Some(s.bounds);
+}
+
 #[test]
 fn hidden_swap_chain_cancel_retry_and_release() -> Result<()> {
     let hwnd = window()?;
@@ -168,8 +251,12 @@ fn hidden_swap_chain_cancel_retry_and_release() -> Result<()> {
             bounds: b,
             view,
             drag: None,
+            windows: Vec::new(),
+            picking: false,
+            alt: false,
             selected: Some(b),
         });
+        window_hit_and_alt_taps(hwnd, shot.as_mut().unwrap());
         #[cfg(feature = "ocr")]
         {
             let mut last = None;

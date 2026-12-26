@@ -533,6 +533,12 @@ impl Host {
         }
         Ok(())
     }
+    pub fn recording(&self) -> bool {
+        self.settings
+            .iter()
+            .chain(&self.menu)
+            .any(|w| w.state.recording.is_some())
+    }
     // While recording, route the application's already registered WM_HOTKEY here too.
     pub fn accepts(&self, msg: &MSG) -> bool {
         self.settings

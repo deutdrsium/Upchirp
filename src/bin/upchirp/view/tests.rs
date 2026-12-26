@@ -66,6 +66,9 @@ fn hidden_burst_pixels_expiry_and_invalidation() -> Result<()> {
             settling: None,
             pressed: None,
             drag: None,
+            windows: Vec::new(),
+            picking: false,
+            alt: false,
             selected: None,
             #[cfg(feature = "annotate")]
             editor: None,

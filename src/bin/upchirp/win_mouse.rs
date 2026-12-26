@@ -14,6 +14,12 @@ const HELD: u8 = 2;
 const RELEASED: u8 = 3;
 const ABORT: u8 = 4;
 const MASK_FAILED: u8 = 5;
+const ARMED: u8 = 6;
+const FREE: u8 = 7;
+const PICK: u8 = 8;
+const RECORDING: u8 = 9;
+const ACTIVE: u8 = 10;
+const HOLD_MS: u32 = 400;
 
 // One producer (hook thread), one consumer (window thread). WAKE carries no
 // coordinates, so a nested message pump cannot lose a release or replay it.
@@ -44,13 +50,13 @@ impl Gesture {
             .compare_exchange(from, to, SeqCst, SeqCst)
             .is_ok()
     }
-    fn begin(&self, p: POINT) -> bool {
-        if !self.change(IDLE, BUSY) {
+    fn begin(&self, p: POINT, phase: u8, from: u8) -> bool {
+        if self.phase.load(SeqCst) != from {
             return false;
         }
         self.start.store(pack(p), SeqCst);
         self.end.store(pack(p), SeqCst);
-        self.change(BUSY, HELD)
+        self.change(from, phase)
     }
     fn update(&self, p: POINT, up: bool) -> bool {
         if self.phase.load(SeqCst) != HELD {
@@ -60,7 +66,10 @@ impl Gesture {
         up && self.change(HELD, RELEASED)
     }
     fn abort(&self) -> bool {
-        self.change(HELD, ABORT) || self.change(RELEASED, ABORT)
+        self.change(FREE, ABORT)
+            || self.change(PICK, ABORT)
+            || self.change(HELD, ABORT)
+            || self.change(RELEASED, ABORT)
     }
     fn reset(&self) {
         self.phase.store(IDLE, SeqCst);
@@ -79,7 +88,16 @@ impl Gesture {
 static INPUT: Gesture = Gesture::new();
 
 pub fn reserve() -> bool {
-    INPUT.change(IDLE, BUSY)
+    INPUT.change(IDLE, BUSY) || INPUT.change(ARMED, BUSY)
+}
+pub fn recording(active: bool) {
+    if active {
+        if !INPUT.change(ARMED, RECORDING) {
+            INPUT.change(IDLE, RECORDING);
+        }
+    } else {
+        INPUT.change(RECORDING, IDLE);
+    }
 }
 pub fn reset() {
     INPUT.reset();
@@ -94,12 +112,28 @@ pub fn aborted() -> bool {
     INPUT.phase.load(SeqCst) == ABORT
 }
 pub fn pending() -> bool {
-    matches!(INPUT.phase.load(SeqCst), HELD | RELEASED)
+    matches!(INPUT.phase.load(SeqCst), HELD | RELEASED | FREE | PICK)
 }
 pub fn apply(s: &mut Shot, hwnd: HWND) {
+    if INPUT.change(FREE, ACTIVE) || INPUT.change(BUSY, ACTIVE) {
+        return;
+    }
+    if INPUT.change(PICK, ACTIVE) {
+        s.pick(hwnd, point(INPUT.start.load(SeqCst)));
+        // Ignore a synthetic WM_MOUSEMOVE produced by showing the overlay
+        // if the pointer travelled during the freeze.
+        let mut cursor = POINT::default();
+        if unsafe { GetPhysicalCursorPos(&mut cursor) }.is_ok() {
+            s.pointer(cursor);
+        }
+        return;
+    }
     // Acquire the final point only after observing the release. A later move
     // can never replace it, even when freeze() took the entire drag.
-    let released = INPUT.change(RELEASED, BUSY);
+    let released = INPUT.change(RELEASED, ACTIVE);
+    if !released && INPUT.phase.load(SeqCst) != HELD {
+        return;
+    }
     s.selected = INPUT.region(s.bounds, &s.screens);
     s.view
         .ui
@@ -114,16 +148,90 @@ pub fn apply(s: &mut Shot, hwnd: HWND) {
 #[derive(Clone, Copy, Default)]
 struct Keys {
     win: u8,
+    alt: u8,
+    since: Option<u32>,
     conflict: bool,
     cancelled_escape: bool,
     swallowing: bool,
 }
+fn blocked(pressed: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
+    [
+        VK_CONTROL,
+        VK_SHIFT,
+        VK_RBUTTON,
+        VK_MBUTTON,
+        VK_XBUTTON1,
+        VK_XBUTTON2,
+    ]
+    .into_iter()
+    .any(pressed)
+}
 impl Keys {
-    fn key(&mut self, input: &Gesture, vk: VIRTUAL_KEY, down: bool) -> bool {
+    fn disarm(&mut self, input: &Gesture) {
+        if self.since.take().is_some() {
+            input.change(ARMED, IDLE);
+        }
+    }
+    fn timeout(
+        &mut self,
+        input: &Gesture,
+        now: u32,
+        pressed: impl Fn(VIRTUAL_KEY) -> bool,
+        mask: impl FnOnce() -> bool,
+        wake: impl FnOnce() -> bool,
+    ) {
+        if !self
+            .since
+            .is_some_and(|t| now.wrapping_sub(t) as i32 >= HOLD_MS as i32)
+        {
+            return;
+        }
+        self.since = None;
+        if !input.change(ARMED, BUSY) {
+            return;
+        }
+        if !self.win_pressed(&pressed)
+            || blocked(&pressed)
+            || pressed(VK_MENU)
+            || pressed(VK_LBUTTON)
+            || !mask()
+        {
+            input.change(BUSY, IDLE);
+        } else if input.change(BUSY, FREE) && !wake() {
+            input.change(FREE, IDLE);
+        }
+    }
+    fn win_pressed(&self, pressed: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
+        match self.win {
+            1 => pressed(VK_LWIN),
+            2 => pressed(VK_RWIN),
+            _ => false,
+        }
+    }
+    fn keyboard(
+        &mut self,
+        input: &Gesture,
+        event: &KBDLLHOOKSTRUCT,
+        pressed: impl Fn(VIRTUAL_KEY) -> bool,
+        mask: impl FnOnce() -> bool,
+        wake: impl FnOnce() -> bool,
+    ) -> bool {
+        if event.flags.contains(LLKHF_INJECTED) {
+            return false;
+        }
+        let down = !event.flags.contains(LLKHF_UP);
+        let vk = VIRTUAL_KEY(event.vkCode as u16);
+        // A repeat or a physical release can beat the lower-priority WM_TIMER.
+        if matches!((self.win, vk), (1, VK_LWIN) | (2, VK_RWIN)) {
+            self.timeout(input, event.time, &pressed, mask, wake);
+        }
         if vk == VK_ESCAPE {
             if self.cancelled_escape {
                 self.cancelled_escape = down;
                 return true;
+            }
+            if input.phase.load(SeqCst) == ACTIVE {
+                return false;
             }
             if down && input.abort() {
                 self.cancelled_escape = true;
@@ -133,20 +241,53 @@ impl Keys {
         let bit = match vk {
             VK_LWIN => 1,
             VK_RWIN => 2,
+            VK_MENU | VK_LMENU | VK_RMENU => {
+                let bit = if vk == VK_RMENU { 2 } else { 1 };
+                self.disarm(input);
+                if down {
+                    if self.win == 0 && self.alt == 0 {
+                        self.conflict = false;
+                    }
+                    self.alt |= bit;
+                    self.conflict |= self.alt == 3 || pressed(VK_CONTROL);
+                } else {
+                    self.alt &= !bit;
+                    self.conflict |= self.win != 0;
+                }
+                return false;
+            }
             _ => {
-                if self.win != 0 && down {
+                if down && (self.win != 0 || self.alt != 0) {
+                    self.disarm(input);
                     self.conflict = true;
                 }
                 return false;
             }
         };
         if down {
+            if self.win & bit != 0 {
+                return false;
+            }
             if self.win == 0 {
-                self.conflict = false;
+                // Account for pre-held keys once, before async state includes this down.
+                self.conflict = self.alt != 0 && self.conflict
+                    || self.swallowing
+                    || input.phase.load(SeqCst) == RECORDING
+                    || (1..=254).map(VIRTUAL_KEY).any(|k| {
+                        k != vk
+                            && (!matches!(k, VK_MENU | VK_LMENU | VK_RMENU) || self.alt == 0)
+                            && pressed(k)
+                    });
+                if self.alt == 0 && !self.conflict && input.change(IDLE, ARMED) {
+                    self.since = Some(event.time);
+                }
+            } else {
+                self.disarm(input);
+                self.conflict = true;
             }
             self.win |= bit;
-            self.conflict |= self.win == 3;
-        } else {
+        } else if self.win & bit != 0 {
+            self.disarm(input);
             self.win &= !bit;
         }
         false
@@ -169,34 +310,57 @@ impl Keys {
             }
             return matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP);
         }
-        if msg != WM_LBUTTONDOWN
-            || self.win == 0
-            || self.conflict
-            || !pressed(if self.win == 1 { VK_LWIN } else { VK_RWIN })
-            || [
-                VK_CONTROL,
-                VK_SHIFT,
-                VK_MENU,
-                VK_RBUTTON,
-                VK_MBUTTON,
-                VK_XBUTTON1,
-                VK_XBUTTON2,
-            ]
-            .into_iter()
-            .any(pressed)
+        if msg == WM_MOUSEMOVE {
+            return false;
+        }
+        let current = input.phase.load(SeqCst);
+        if current == ACTIVE {
+            return false;
+        }
+        self.disarm(input);
+        if msg != WM_LBUTTONDOWN {
+            if msg != WM_LBUTTONUP {
+                self.conflict |= self.win != 0 || self.alt != 0;
+            }
+            return false;
+        }
+        let frozen = current == FREE;
+        if !frozen
+            && (self.conflict
+                || !self.win_pressed(&pressed)
+                || blocked(&pressed)
+                || pressed(VK_MENU) != (self.alt != 0)
+                || current == RECORDING)
         {
             return false;
         }
         self.swallowing = true;
         // Even if UIPI rejects the mask, keep both halves of the click
         // away from the underlying window. Never suppress physical Win-up.
+        let phase = if self.alt != 0 && !self.conflict && !blocked(&pressed) {
+            PICK
+        } else {
+            HELD
+        };
+        if frozen {
+            // The original WAKE already owns the freeze. Publish the click
+            // before show consumes FREE, or pass it to the focused overlay.
+            if phase == PICK {
+                mask();
+            }
+            if !input.begin(p, phase, FREE) && input.phase.load(SeqCst) == ACTIVE {
+                self.swallowing = false;
+                return false;
+            }
+            return true;
+        }
         let started = if mask() {
-            input.begin(p)
+            input.begin(p, phase, IDLE)
         } else {
             input.change(IDLE, MASK_FAILED)
         };
         if started && !wake() {
-            input.change(HELD, IDLE);
+            input.change(phase, IDLE);
             input.change(MASK_FAILED, IDLE);
         }
         true
@@ -205,6 +369,38 @@ impl Keys {
 thread_local! {
     static KEYS: Cell<Keys> = Cell::new(Keys::default());
     static WINDOW: Cell<HWND> = Cell::new(HWND::default());
+    static TIMER: Cell<usize> = const { Cell::new(0) };
+    static FOREGROUND: Cell<HWND> = Cell::new(HWND::default());
+}
+fn stop_timer() {
+    let id = TIMER.take();
+    if id != 0 {
+        unsafe {
+            let _ = KillTimer(None, id);
+        }
+    }
+}
+fn save(mut keys: Keys, now: u32) {
+    if let Some(start) = keys.since {
+        if TIMER.get() == 0 {
+            if KEYS.get().since.is_none() {
+                FOREGROUND.set(unsafe { GetForegroundWindow() });
+            }
+            let elapsed = (now.wrapping_sub(start) as i32).max(0) as u32;
+            let id = unsafe { SetTimer(None, 0, HOLD_MS.saturating_sub(elapsed), None) };
+            if id == 0 {
+                keys.disarm(&INPUT);
+            }
+            TIMER.set(id);
+        }
+    } else {
+        stop_timer();
+    }
+    KEYS.set(keys);
+}
+fn mask_hold() -> bool {
+    let foreground = FOREGROUND.get();
+    !foreground.is_invalid() && foreground == unsafe { GetForegroundWindow() } && mask_start()
 }
 fn wake() -> bool {
     unsafe { PostMessageW(Some(WINDOW.get()), WAKE, WPARAM(0), LPARAM(0)).is_ok() }
@@ -213,19 +409,15 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if code == HC_ACTION as i32 {
             let event = &*(l.0 as *const KBDLLHOOKSTRUCT);
-            if !event.flags.contains(LLKHF_INJECTED) {
-                let down = !event.flags.contains(LLKHF_UP);
-                let vk = VIRTUAL_KEY(event.vkCode as u16);
-                let mut keys = KEYS.get();
-                let was_cancelled = keys.cancelled_escape;
-                let swallow = keys.key(&INPUT, vk, down);
-                KEYS.set(keys);
-                if swallow {
-                    if !was_cancelled {
-                        wake();
-                    }
-                    return LRESULT(1);
+            let mut keys = KEYS.get();
+            let was_cancelled = keys.cancelled_escape;
+            let swallow = keys.keyboard(&INPUT, event, pressed, mask_hold, wake);
+            save(keys, event.time);
+            if swallow {
+                if !was_cancelled {
+                    wake();
                 }
+                return LRESULT(1);
             }
         }
         CallNextHookEx(None, code, w, l)
@@ -262,6 +454,9 @@ fn pressed(vk: VIRTUAL_KEY) -> bool {
 fn mouse_event(msg: u32, p: POINT) -> bool {
     let mut keys = KEYS.get();
     let swallow = keys.mouse(&INPUT, msg, p, pressed, mask_start, wake);
+    if keys.since.is_none() {
+        stop_timer();
+    }
     KEYS.set(keys);
     swallow
 }
@@ -298,9 +493,20 @@ impl Hooks {
                 if let Ok(m) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), Some(module.into()), 0) {
                     if tx.send(GetCurrentThreadId()).is_ok() {
                         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                            DispatchMessageW(&msg);
+                            if msg.message == WM_TIMER
+                                && msg.hwnd.is_invalid()
+                                && msg.wParam.0 == TIMER.get()
+                            {
+                                stop_timer();
+                                let mut keys = KEYS.get();
+                                keys.timeout(&INPUT, msg.time, pressed, mask_hold, wake);
+                                save(keys, msg.time);
+                            } else {
+                                DispatchMessageW(&msg);
+                            }
                         }
                     }
+                    stop_timer();
                     let _ = UnhookWindowsHookEx(m);
                 }
                 let _ = UnhookWindowsHookEx(k);

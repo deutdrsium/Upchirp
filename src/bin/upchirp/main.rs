@@ -86,6 +86,9 @@ struct Shot {
     pressed: Option<Action>,
     drag: Option<Drag>,
     selected: Option<RECT>,
+    windows: Vec<RECT>,
+    picking: bool,
+    alt: bool,
 }
 
 fn desktop(monitors: &[Monitor]) -> Result<RECT> {
@@ -141,6 +144,7 @@ impl Shot {
     fn freeze(hwnd: HWND, prefs: &Preferences) -> Result<Self> {
         let monitors = monitors()?;
         let bounds = desktop(&monitors)?;
+        let windows = selection::windows(hwnd, bounds);
         let mut frames = Vec::new();
         for monitor in monitors {
             frames.push(
@@ -186,6 +190,9 @@ impl Shot {
             view,
             drag: None,
             selected: None,
+            windows,
+            picking: false,
+            alt: false,
         })
     }
     fn show(&mut self, hwnd: HWND, prefs: &Preferences) -> Result<()> {
@@ -201,9 +208,7 @@ impl Shot {
             }
         }
         self.system_style(hwnd, prefs);
-        if win_mouse::pending() {
-            win_mouse::apply(self, hwnd);
-        }
+        win_mouse::apply(self, hwnd);
         self.view.draw(self.selected)
     }
 }
@@ -273,8 +278,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             WM_SETTINGCHANGE | WM_THEMECHANGED => {
                 let _ = PostMessageW(Some(hwnd), SETTINGS, WPARAM(0), LPARAM(0));
             }
-            WM_CAPTURECHANGED => {
+            WM_CAPTURECHANGED | WM_KILLFOCUS | WM_CANCELMODE => {
                 let _ = PostMessageW(Some(hwnd), LOST, w, l);
+                return DefWindowProcW(hwnd, msg, w, l);
             }
             WM_ACTIVATEAPP if w.0 == 0 && IsWindowVisible(hwnd).as_bool() => {
                 CANCEL.set(true);
@@ -295,6 +301,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 let _ = ValidateRect(Some(hwnd), None);
                 let _ = PostMessageW(Some(hwnd), REDRAW, WPARAM(0), LPARAM(0));
             }
+            WM_SYSCOMMAND if w.0 & 0xfff0 == SC_KEYMENU as usize => {}
             WM_DESTROY => PostQuitMessage(0),
             _ => return DefWindowProcW(hwnd, msg, w, l),
         }
@@ -402,7 +409,9 @@ fn events(hwnd: HWND, icon: &mut NOTIFYICONDATAW, host: &mut settings::Host) -> 
         let down = false;
         let mut requested = None;
         if host.accepts(&msg) {
-            let (action, key) = match host.handle(&msg) {
+            let result = host.handle(&msg);
+            win_mouse::recording(host.recording());
+            let (action, key) = match result {
                 Ok(Some(v)) => v,
                 Ok(None) => continue,
                 Err(_) => {
@@ -463,6 +472,30 @@ fn events(hwnd: HWND, icon: &mut NOTIFYICONDATAW, host: &mut settings::Host) -> 
                 cancel(hwnd, &mut shot);
             }
             continue;
+        }
+        if msg.hwnd == hwnd
+            && let Some(s) = shot.as_mut()
+        {
+            let before = s.selected;
+            if s.alt_key(&msg, || {
+                use windows::Win32::UI::Input::{
+                    GetCurrentInputMessageSource, IMO_INJECTED, INPUT_MESSAGE_SOURCE,
+                };
+                let mut source = INPUT_MESSAGE_SOURCE::default();
+                unsafe {
+                    let _ = GetCurrentInputMessageSource(&mut source);
+                }
+                source.originId != IMO_INJECTED
+                    && !win_mouse::pending()
+                    && ![VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN]
+                        .into_iter()
+                        .any(|key| unsafe { GetKeyState(key.0 as i32) < 0 })
+            }) {
+                if before == s.selected {
+                    continue;
+                }
+                msg.message = REDRAW;
+            }
         }
         #[cfg(feature = "ocr")]
         if host.prefs.enabled(Feature::Ocr) && ocr::handle(hwnd, &mut shot, &mut last, &msg) {
@@ -526,6 +559,14 @@ fn events(hwnd: HWND, icon: &mut NOTIFYICONDATAW, host: &mut settings::Host) -> 
         let mut clicked = None;
         let mut dirty = m == REDRAW;
         if let Some(s) = shot.as_mut() {
+            if m == WM_KEYDOWN
+                && !matches!(
+                    VIRTUAL_KEY(msg.wParam.0 as u16),
+                    VK_SHIFT | VK_CONTROL | VK_LWIN | VK_RWIN
+                )
+            {
+                s.picking = false;
+            }
             match m {
                 WM_TIMER if msg.wParam.0 == controls::CLOCK => dirty = s.tick(hwnd, Instant::now()),
                 SETTINGS => {
@@ -533,20 +574,27 @@ fn events(hwnd: HWND, icon: &mut NOTIFYICONDATAW, host: &mut settings::Host) -> 
                     dirty = true;
                 }
                 WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP if !win_mouse::pending() => {
+                    let moved = msg.pt != s.view.ui.pointer;
                     dirty = s.pointer(msg.pt);
-                    if m == WM_LBUTTONDOWN
+                    if (m == WM_LBUTTONDOWN || m == WM_MOUSEMOVE && moved && s.picking)
                         && s.drag.is_none()
                         && let Some(r) = s.selected
                     {
                         let (layout, _) = s.view.layout(r);
                         if controls::on_panel(&layout, msg.pt) {
-                            s.pressed = s.view.ui.hit_test(&layout, msg.pt);
-                            if s.pressed.is_some() {
-                                unsafe {
-                                    SetCapture(hwnd);
+                            if m == WM_LBUTTONDOWN {
+                                s.picking = false;
+                                s.pressed = s.view.ui.hit_test(&layout, msg.pt);
+                                if s.pressed.is_some() {
+                                    unsafe {
+                                        SetCapture(hwnd);
+                                    }
                                 }
+                                continue;
                             }
-                            continue;
+                        } else if m == WM_MOUSEMOVE && s.window_at(msg.pt) != Some(r) {
+                            s.pick(hwnd, msg.pt);
+                            dirty = true;
                         }
                     }
                     if m == WM_LBUTTONUP
@@ -593,6 +641,21 @@ fn events(hwnd: HWND, icon: &mut NOTIFYICONDATAW, host: &mut settings::Host) -> 
             match m {
                 WAKE | WM_MOUSEMOVE if win_mouse::pending() => {
                     win_mouse::apply(s, hwnd);
+                    dirty = true;
+                }
+                WM_LBUTTONDOWN
+                    if s.picking
+                        || unsafe {
+                            GetKeyState(VK_MENU.0 as i32) < 0
+                                && GetKeyState(VK_CONTROL.0 as i32) >= 0
+                                && GetKeyState(VK_SHIFT.0 as i32) >= 0
+                        } =>
+                {
+                    let choosing = s.picking;
+                    s.pick(hwnd, msg.pt);
+                    if choosing {
+                        s.picking = false;
+                    }
                     dirty = true;
                 }
                 WM_LBUTTONDOWN => {
@@ -675,9 +738,7 @@ fn events(hwnd: HWND, icon: &mut NOTIFYICONDATAW, host: &mut settings::Host) -> 
                             selection::select_all(s.selected, msg.pt, s.bounds, &s.screens)
                         }
                         VK_R if ctrl && !repeat => last,
-                        VK_W if !ctrl && !shift && !repeat => {
-                            selection::window_at(hwnd, msg.pt, s.bounds)
-                        }
+                        VK_W if !ctrl && !shift && !repeat => s.window_at(msg.pt),
                         _ => s
                             .selected
                             .and_then(|r| selection::nudge(r, s.bounds, key, ctrl, shift)),
@@ -703,7 +764,11 @@ fn events(hwnd: HWND, icon: &mut NOTIFYICONDATAW, host: &mut settings::Host) -> 
                 view::invalidate();
                 cancel(hwnd, &mut shot);
                 alert(None, w!("显示失败，请重新截图。"));
-            } else if s.drag.is_none() && s.selected.is_some() && intent != Feature::Capture {
+            } else if !s.picking
+                && s.drag.is_none()
+                && s.selected.is_some()
+                && intent != Feature::Capture
+            {
                 match std::mem::replace(&mut intent, Feature::Capture) {
                     #[cfg(feature = "ocr")]
                     Feature::Ocr => ocr::open(hwnd, s),

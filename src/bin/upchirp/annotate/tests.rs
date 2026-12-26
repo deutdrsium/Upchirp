@@ -106,8 +106,26 @@ fn review_hidden_outputs() -> Result<()> {
         bounds: B,
         view,
         drag: None,
+        windows: vec![RECT { right: 0, ..B }],
+        picking: false,
+        alt: false,
         selected: Some(B),
     };
+    for message in [WM_SYSKEYDOWN, WM_SYSKEYUP] {
+        s.alt_key(
+            &MSG {
+                hwnd,
+                message,
+                wParam: WPARAM(VK_MENU.0 as usize),
+                pt: A,
+                ..Default::default()
+            },
+            || true,
+        );
+    }
+    s.pick(hwnd, A);
+    assert!(!s.picking);
+    assert_eq!(s.selected, Some(B));
     s.redraw()?;
     let expected = s.final_image()?;
     for x in 54..=74 {

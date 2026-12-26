@@ -1,5 +1,275 @@
 use super::*;
 
+fn event(vk: VIRTUAL_KEY, down: bool, time: u32) -> KBDLLHOOKSTRUCT {
+    KBDLLHOOKSTRUCT {
+        vkCode: vk.0 as u32,
+        flags: if down { Default::default() } else { LLKHF_UP },
+        time,
+        ..Default::default()
+    }
+}
+impl Keys {
+    fn key(&mut self, g: &Gesture, vk: VIRTUAL_KEY, down: bool) -> bool {
+        self.keyboard(g, &event(vk, down, 0), |_| false, || panic!(), || panic!())
+    }
+}
+
+#[test]
+fn short_press_exact_hold_repeat_and_release_race() {
+    for win in [VK_LWIN, VK_RWIN] {
+        for elapsed in [399, 400, 401] {
+            for timer_first in [true, false] {
+                let g = Gesture::new();
+                let mut k = Keys::default();
+                let start = u32::MAX - 200;
+                let masks = Cell::new(0);
+                let wakes = Cell::new(0);
+                let mask = || {
+                    masks.set(masks.get() + 1);
+                    true
+                };
+                let wake = || {
+                    wakes.set(wakes.get() + 1);
+                    true
+                };
+                let pressed = |v| v == win;
+                let send = |k: &mut Keys, down, ms| {
+                    assert!(!k.keyboard(
+                        &g,
+                        &event(win, down, start.wrapping_add(ms)),
+                        pressed,
+                        mask,
+                        wake
+                    ))
+                };
+                send(&mut k, true, 0);
+                send(&mut k, true, 250);
+                k.timeout(&g, start.wrapping_add(399), pressed, mask, wake);
+                assert_eq!(g.phase.load(SeqCst), ARMED);
+                let now = start.wrapping_add(elapsed);
+                if timer_first {
+                    k.timeout(&g, now, pressed, mask, wake);
+                    assert_eq!(
+                        g.phase.load(SeqCst),
+                        if elapsed >= 400 { FREE } else { ARMED }
+                    );
+                    send(&mut k, true, elapsed);
+                }
+                send(&mut k, false, elapsed);
+                k.timeout(&g, now + 900, pressed, mask, wake);
+                let count = usize::from(elapsed >= 400);
+                assert_eq!((masks.get(), wakes.get()), (count, count));
+                assert_eq!(g.phase.load(SeqCst), if count == 1 { FREE } else { IDLE });
+                assert!(k.since.is_none());
+                assert_eq!(k.win, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn conflicts_cancel_until_the_next_physical_press() {
+    let g = Gesture::new();
+    let mut k = Keys::default();
+    for key in [
+        VK_E, VK_TAB, VK_LMENU, VK_RMENU, VK_CONTROL, VK_SHIFT, VK_RWIN, VK_ESCAPE,
+    ] {
+        assert!(!k.key(&g, VK_LWIN, true));
+        assert!(!k.key(&g, key, true));
+        assert!(!k.key(&g, key, false));
+        assert!(!k.key(&g, VK_LWIN, true));
+        k.timeout(&g, 500, |_| true, || panic!(), || panic!());
+        assert_eq!(g.phase.load(SeqCst), IDLE);
+        assert!(!k.key(&g, VK_LWIN, false));
+    }
+    for key in [
+        VK_E, VK_LBUTTON, VK_RBUTTON, VK_CONTROL, VK_SHIFT, VK_MENU, VK_RWIN,
+    ] {
+        k.keyboard(
+            &g,
+            &event(VK_LWIN, true, 0),
+            |v| v == key,
+            || panic!(),
+            || panic!(),
+        );
+        assert!(k.since.is_none());
+        k.key(&g, VK_LWIN, false);
+    }
+    for msg in [
+        WM_RBUTTONDOWN,
+        WM_MOUSEWHEEL,
+        WM_MBUTTONDOWN,
+        WM_XBUTTONDOWN,
+    ] {
+        k.key(&g, VK_RWIN, true);
+        assert!(!mouse(&mut k, &g, msg, A));
+        k.key(&g, VK_RWIN, true);
+        assert!(k.since.is_none());
+        k.key(&g, VK_RWIN, false);
+    }
+    let mut injected = event(VK_RWIN, true, 0);
+    injected.flags |= LLKHF_INJECTED;
+    k.keyboard(&g, &injected, |_| false, || panic!(), || panic!());
+    assert_eq!(g.phase.load(SeqCst), IDLE);
+    k.key(&g, VK_RWIN, true);
+    injected.flags |= LLKHF_UP;
+    injected.time = 500;
+    k.keyboard(&g, &injected, |_| false, || panic!(), || panic!());
+    assert_eq!(g.phase.load(SeqCst), ARMED);
+    assert!(!mouse(&mut k, &g, WM_MOUSEMOVE, A));
+    k.timeout(&g, 400, |v| v == VK_RWIN, || true, || true);
+    assert_eq!(g.phase.load(SeqCst), FREE);
+}
+
+#[test]
+fn interrupted_or_failed_hold_releases_the_reservation() {
+    for phase in [IDLE, BUSY, RECORDING] {
+        for (held, mask, wake) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let g = Gesture::new();
+            let mut k = Keys::default();
+            k.key(&g, VK_LWIN, true);
+            if phase != IDLE {
+                assert!(g.change(ARMED, phase));
+            }
+            k.timeout(
+                &g,
+                400,
+                |v| held && v == VK_LWIN,
+                || {
+                    assert_eq!(phase, IDLE);
+                    mask
+                },
+                || wake,
+            );
+            assert_eq!(g.phase.load(SeqCst), phase);
+            g.reset();
+            k.key(&g, VK_LWIN, true);
+            k.timeout(&g, 999, |v| v == VK_LWIN, || panic!(), || panic!());
+            assert_eq!(g.phase.load(SeqCst), IDLE);
+            k.key(&g, VK_LWIN, false);
+            k.key(&g, VK_LWIN, true);
+            k.timeout(&g, 400, |v| v == VK_LWIN, || true, || true);
+            assert!(k.key(&g, VK_ESCAPE, true));
+            assert_eq!(g.phase.load(SeqCst), ABORT);
+            g.reset();
+            assert!(k.key(&g, VK_ESCAPE, false));
+            assert!(mouse(&mut k, &g, WM_LBUTTONDOWN, A));
+            assert_eq!(g.phase.load(SeqCst), HELD);
+        }
+    }
+}
+
+#[test]
+fn alt_click_keeps_the_down_point_and_never_requests_a_second_freeze() {
+    for win in [VK_LWIN, VK_RWIN] {
+        for alt in [VK_LMENU, VK_RMENU] {
+            for order in [0, 1, 2] {
+                let g = Gesture::new();
+                let mut k = Keys::default();
+                let wakes = Cell::new(0);
+                let wake = || {
+                    wakes.set(wakes.get() + 1);
+                    true
+                };
+                if order == 0 {
+                    k.key(&g, alt, true);
+                }
+                k.key(&g, win, true);
+                if order == 2 {
+                    k.timeout(&g, 400, |v| v == win, || true, wake);
+                }
+                if order != 0 {
+                    k.key(&g, alt, true);
+                }
+                k.timeout(&g, 600, |v| v == win, || panic!(), || panic!());
+                assert!(k.mouse(
+                    &g,
+                    WM_LBUTTONDOWN,
+                    A,
+                    |v| v == win || v == VK_MENU,
+                    || true,
+                    wake
+                ));
+                assert!(!mouse(&mut k, &g, WM_MOUSEMOVE, B));
+                assert!(!k.key(&g, alt, false));
+                assert!(!k.key(&g, win, false));
+                assert!(mouse(&mut k, &g, WM_LBUTTONUP, B));
+                assert_eq!(wakes.get(), 1);
+                assert_eq!(g.phase.load(SeqCst), PICK);
+                assert_eq!(point(g.start.load(SeqCst)), A);
+                assert!(g.abort());
+            }
+        }
+    }
+}
+
+#[test]
+fn hold_routes_the_first_drag_during_freeze_and_then_yields_to_the_overlay() {
+    for showing in [false, true] {
+        let g = Gesture::new();
+        let mut k = Keys::default();
+        k.key(&g, VK_LWIN, true);
+        k.timeout(&g, 400, |v| v == VK_LWIN, || true, || true);
+        if showing {
+            assert!(g.change(FREE, ACTIVE));
+            k.key(&g, VK_LMENU, true);
+        }
+        assert_eq!(
+            k.mouse(
+                &g,
+                WM_LBUTTONDOWN,
+                A,
+                |v| matches!(v, VK_LWIN | VK_MENU),
+                || panic!(),
+                || panic!()
+            ),
+            !showing
+        );
+        assert_eq!(mouse(&mut k, &g, WM_LBUTTONUP, B), !showing);
+        if showing {
+            assert_eq!(g.phase.load(SeqCst), ACTIVE);
+            assert!(!k.key(&g, VK_LMENU, false));
+        } else {
+            assert_eq!(g.phase.load(SeqCst), RELEASED);
+            assert!(region(&g).is_some());
+        }
+        assert!(!k.key(&g, VK_LWIN, false));
+    }
+}
+
+#[test]
+fn recording_and_altgr_do_not_steal_input() {
+    for recording in [true, false] {
+        let g = Gesture::new();
+        let mut k = Keys::default();
+        if recording {
+            g.change(IDLE, RECORDING);
+        }
+        k.key(&g, VK_LWIN, true);
+        if !recording {
+            k.key(&g, VK_CONTROL, true);
+        }
+        k.key(&g, VK_RMENU, true);
+        assert!(!k.mouse(
+            &g,
+            WM_LBUTTONDOWN,
+            A,
+            |v| matches!(v, VK_LWIN | VK_MENU),
+            || panic!(),
+            || panic!()
+        ));
+        assert!(k.since.is_none());
+        assert_eq!(
+            g.phase.load(SeqCst),
+            if recording { RECORDING } else { IDLE }
+        );
+    }
+}
+
 #[test]
 fn review_escape_retry() {
     let g = Gesture::new();
@@ -22,7 +292,7 @@ fn review_escape_retry() {
 fn foreground_only_receives_the_next_independent_escape() {
     let g = Gesture::new();
     let mut k = Keys::default();
-    assert!(g.begin(A));
+    assert!(g.begin(A, HELD, IDLE));
     assert!(k.key(&g, VK_ESCAPE, true));
     g.reset();
     let foreground: Vec<_> = [
@@ -87,7 +357,7 @@ fn escape_preserves_shortcut_conflicts_and_passes_when_busy() {
         let mut k = Keys::default();
         k.key(&g, VK_LWIN, true);
         if busy {
-            assert!(g.change(IDLE, BUSY));
+            assert!(g.change(ARMED, BUSY));
         }
         assert!(mouse(&mut k, &g, WM_LBUTTONDOWN, A));
         if !busy {
@@ -175,7 +445,7 @@ fn quick_click_and_busy_repeat() {
     assert!(mouse(&mut k, &g, WM_LBUTTONDOWN, B));
     assert!(mouse(&mut k, &g, WM_LBUTTONUP, A));
     assert_eq!(region(&g), None);
-    assert!(!g.begin(B));
+    assert!(!g.begin(B, HELD, IDLE));
 }
 
 #[test]
