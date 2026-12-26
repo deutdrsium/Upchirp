@@ -1,4 +1,5 @@
 use super::*;
+use windows::Win32::System::Com::*;
 
 #[test]
 fn review_redact_hit_order() -> Result<()> {
@@ -398,12 +399,29 @@ fn keyboard_tools_commit_once_and_share_flat_output() -> Result<()> {
     Ok(())
 }
 
+struct Apartment;
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() }
+    }
+}
+
+#[test]
+fn preview_and_export_sessions_on_one_thread() -> Result<()> {
+    for _ in 0..3 {
+        preview_is_clipped_at_virtual_desktop_offset()?;
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+        let _apt = Apartment;
+        keyboard_tools_commit_once_and_share_flat_output()?;
+    }
+    Ok(())
+}
+
 #[test]
 fn preview_is_clipped_at_virtual_desktop_offset() -> Result<()> {
-    use windows::Win32::{
-        Graphics::{Direct2D::*, Imaging::*},
-        System::Com::*,
-    };
+    use windows::Win32::Graphics::{Direct2D::*, Imaging::*};
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+    let _apt = Apartment;
     let mut e = Editor::new(sample(), VK_8)?;
     e.begin(A)?;
     e.update(POINT { x: 180, y: 140 })?;
@@ -415,14 +433,6 @@ fn preview_is_clipped_at_virtual_desktop_offset() -> Result<()> {
     };
     let mut pixels = vec![0; 160 * 96 * 4];
     unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        struct Apartment;
-        impl Drop for Apartment {
-            fn drop(&mut self) {
-                unsafe { CoUninitialize() }
-            }
-        }
-        let _apt = Apartment;
         let wic: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let bitmap = wic.CreateBitmap(
