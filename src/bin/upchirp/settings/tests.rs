@@ -170,10 +170,18 @@ fn hidden_pages_and_input() -> Result<()> {
             y: y * dpi as i32 / 96,
         };
         let button = Record(Capture);
-        for x in [276, 364, 450] {
-            assert_eq!(w.layout.as_ref().unwrap().hit_test(pt(x, 34)), Some(button));
+        let layout = w.layout.as_ref().unwrap();
+        let r = layout.buttons.iter().find(|(a, _)| *a == button).unwrap().1;
+        let y = ((r.top + r.bottom) * 0.5) as i32;
+        let p = pt(((r.left + r.right) * 0.5) as i32, y);
+        for hit in [
+            pt(r.left.ceil() as i32 + 1, y),
+            p,
+            pt(r.right as i32 - 2, y),
+        ] {
+            assert_eq!(layout.hit_test(hit), Some(button));
         }
-        let p = pt(364, 34);
+        assert_eq!(layout.hit_test(pt(450, 34)), None);
         w.pointer(WM_LBUTTONDOWN, p);
         w.pointer(WM_MOUSEMOVE, pt(100, 60));
         assert_eq!(w.pointer(WM_LBUTTONUP, p), None);

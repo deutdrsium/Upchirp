@@ -183,7 +183,7 @@ impl Painter {
             Ok(m.width)
         }
     }
-    fn fit(&self, value: &str, width: f32) -> Result<String> {
+    pub(super) fn fit(&self, value: &str, width: f32) -> Result<String> {
         if self.measure(value)? <= width {
             return Ok(value.to_owned());
         }
@@ -291,8 +291,8 @@ impl Painter {
         }
         match s.page {
             Page::Features => {
-                for &(f, mouse, key, bad) in &l.chips {
-                    let y = key.top + 11.5;
+                for (f, [mouse, key, bad]) in FEATURES.into_iter().zip(&l.chips) {
+                    let y = 34. + 48. * f as usize as f32;
                     let live = s.installed(f);
                     if f != Annotate {
                         line(y + 24.)
@@ -320,30 +320,35 @@ impl Painter {
                             DWRITE_TEXT_ALIGNMENT_CENTER,
                         );
                     }
-                    let (active, wanted) = s.key(f);
-                    for (r, value, failed) in [
-                        (mouse, s.mouse.as_str(), false),
-                        (key, active, false),
-                        (bad, wanted, true),
-                    ] {
-                        if r.left == r.right {
+                    for chip in [mouse, key, bad] {
+                        if chip.text.is_empty() {
                             continue;
                         }
-                        let error = failed || (live && s.conflict == Some(f) && r == key);
-                        let recording = live && s.recording == Some(f) && r == key;
-                        let quiet = (f == Capture && r == key && !s.mouse.is_empty())
+                        let r = chip.area;
+                        let failed = r == bad.area;
+                        let error = failed || (live && s.conflict == Some(f) && r == key.area);
+                        let recording = live && s.recording == Some(f) && r == key.area;
+                        let quiet = (f == Capture && r == key.area && !mouse.text.is_empty())
                             || s.modules[f as usize] == Module::Off;
                         let c = if error {
                             t.error()
                         } else if recording {
                             t.accent
-                        } else if quiet && wanted.is_empty() {
+                        } else if quiet && bad.text.is_empty() {
                             t.sub()
                         } else {
                             t.ink
                         };
-                        if r != mouse && live {
+                        if r != mouse.area && live {
                             self.interaction(s, Record(f), r, t);
+                            if s.focus == Some(Record(f)) {
+                                self.border(
+                                    inset(r, if r.bottom - r.top == 20. { 1. } else { -2. }),
+                                    5.,
+                                    t.accent,
+                                    1.5,
+                                );
+                            }
                         }
                         self.border(
                             inset(r, 0.5),
@@ -351,9 +356,8 @@ impl Painter {
                             if error || recording { c } else { t.line },
                             1.,
                         );
-                        let text = self.fit(value, r.right - r.left - 6.)?;
                         self.text(
-                            &text,
+                            &chip.text,
                             &self.small,
                             r,
                             c,
@@ -361,7 +365,13 @@ impl Painter {
                             DWRITE_TEXT_ALIGNMENT_CENTER,
                         );
                         if failed {
-                            self.fill(rect(r.left + 3., y, r.right - r.left - 6., 1.), 0., c, 1.);
+                            let y = (r.top + r.bottom) / 2.;
+                            self.fill(
+                                rect(r.left + 3., y - 0.5, r.right - r.left - 6., 1.),
+                                0.,
+                                c,
+                                0.55,
+                            );
                             self.text(
                                 "已被占用",
                                 &self.small,
@@ -530,7 +540,7 @@ impl Painter {
                 Run(_) | Settings | Exit => self.menu_item(s, a, r, t)?,
                 Record(_) => {}
             }
-            if s.focus == Some(a) {
+            if s.focus == Some(a) && !matches!(a, Record(_)) {
                 self.border(
                     inset(r, if s.page == Page::Menu { 1. } else { -2. }),
                     6.,
@@ -638,8 +648,8 @@ impl Painter {
                 } else {
                     "放下绳子"
                 };
-                let w = if f == Rope { 59. } else { 87. };
-                let key = self.fit(&s.shortcuts[f as usize].active, w)?;
+                let w = if f == Rope { 72. } else { 100. };
+                let key = self.fit(&compact(&s.shortcuts[f as usize].active), w)?;
                 self.text(
                     &key,
                     &self.small,
