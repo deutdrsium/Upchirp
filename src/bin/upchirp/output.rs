@@ -53,6 +53,9 @@ impl Drop for Dib {
 
 fn dib(image: &Image) -> Result<Dib> {
     let (w, h) = dimensions(image.bounds)?;
+    if image.pixels.len() != w * h * 4 {
+        return Err(E_INVALIDARG.into());
+    }
     let header = BITMAPINFOHEADER {
         biSize: size_of::<BITMAPINFOHEADER>() as u32,
         biWidth: w as i32,
@@ -86,12 +89,26 @@ fn dib(image: &Image) -> Result<Dib> {
     }
 }
 
+fn retry_open(mut open: impl FnMut() -> Result<()>) -> Result<()> {
+    for _ in 0..3 {
+        match open() {
+            Err(e) if e.code() == E_ACCESSDENIED => std::thread::sleep(Duration::from_millis(4)),
+            result => return result,
+        }
+    }
+    open()
+}
+
 pub fn copy(hwnd: HWND, image: &Image) -> Result<()> {
     const CF_DIB: u32 = 8;
     let data = dib(image)?;
     unsafe {
-        OpenClipboard(Some(hwnd))?;
-        let set = EmptyClipboard().and_then(|_| SetClipboardData(CF_DIB, Some(HANDLE(data.0.0))));
+        retry_open(|| OpenClipboard(Some(hwnd)))?;
+        let set = if cancelled() {
+            Err(E_ABORT.into())
+        } else {
+            EmptyClipboard().and_then(|_| SetClipboardData(CF_DIB, Some(HANDLE(data.0.0))))
+        };
         if set.is_ok() {
             std::mem::forget(data);
         }
@@ -111,18 +128,29 @@ fn encode(image: &mut Image, out: impl Write) -> std::result::Result<(), png::En
         px[3] = 255;
     }
     let mut writer = encoder.write_header()?;
-    writer.write_image_data(&image.pixels)?;
+    let mut stream = writer.stream_writer()?;
+    stream.write_all(&image.pixels)?;
+    stream.finish()?;
     writer.finish()
 }
 
 fn write_png(path: &Path, mut image: Image) -> std::io::Result<()> {
     let tmp = path.with_file_name(format!(".upchirp-{}.tmp", std::process::id()));
+    if cancelled() {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
     let mut file = fs::File::create_new(&tmp)?;
     let result = encode(&mut image, &mut file)
         .map_err(std::io::Error::other)
         .and_then(|_| file.sync_all());
     drop(file);
-    let result = result.and_then(|_| fs::rename(&tmp, path));
+    let result = result.and_then(|_| {
+        if cancelled() {
+            Err(std::io::ErrorKind::Interrupted.into())
+        } else {
+            fs::rename(&tmp, path)
+        }
+    });
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
@@ -148,6 +176,9 @@ pub fn save(hwnd: HWND, image: Image) -> Result<bool> {
             }
             return Err(E_FAIL.into());
         }
+    }
+    if cancelled() {
+        return Ok(false);
     }
     let end = path.iter().position(|&v| v == 0).ok_or(E_FAIL)?;
     let name = OsString::from_wide(&path[..end]);
@@ -192,11 +223,45 @@ mod tests {
     }
 
     #[test]
+    fn busy_clipboard_retries_are_bounded() {
+        let mut calls = 0;
+        retry_open(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(E_ACCESSDENIED.into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+        calls = 0;
+        assert!(
+            retry_open(|| {
+                calls += 1;
+                Err(E_ACCESSDENIED.into())
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 4);
+        let mut invalid = sample();
+        invalid.pixels.pop();
+        assert!(dib(&invalid).is_err());
+    }
+
+    #[test]
     fn png_retry_preserves_existing_file_and_round_trips() {
         let dir = std::env::temp_dir().join(format!("upchirp-test-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("图.png");
         fs::write(&path, b"old").unwrap();
+        CANCEL.set(true);
+        assert_eq!(
+            write_png(&path, sample()).unwrap_err().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+        CANCEL.set(false);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
         let tmp = dir.join(format!(".upchirp-{}.tmp", std::process::id()));
         fs::write(&tmp, b"lock").unwrap();
         assert!(write_png(&path, sample()).is_err());
