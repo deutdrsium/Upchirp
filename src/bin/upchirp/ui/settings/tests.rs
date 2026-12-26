@@ -103,8 +103,26 @@ fn missing_and_fallback() -> Result<()> {
     };
     let l = painter.layout(&s)?;
     assert_eq!(l.next_focus(None, true), Record(Capture));
+    let [mouse, active, wanted] = &l.chips[0];
+    assert_eq!(mouse.text, "Win+鼠标左键");
+    assert!(active.text.is_empty());
+    assert_eq!(wanted.text, "Ctrl+Shift+Print Screen");
+    assert_eq!(wanted.area.top - mouse.area.bottom, 3.);
+    assert!(wanted.area.left >= 190.);
+    s.shortcuts[0].registration = Registration::Fallback {
+        wanted: "Ctrl + Shift + F8".into(),
+    };
+    let l = painter.layout(&s)?;
+    let [mouse, active, wanted] = &l.chips[0];
+    assert_eq!(mouse.text, "Win+鼠标左键");
+    assert!(active.text.is_empty());
+    assert_eq!(mouse.area.top, wanted.area.top);
+    assert_eq!(mouse.area.right + 6., wanted.area.left);
+    assert_eq!(l.hit_test(POINT { x: 390, y: 34 }), Some(Record(Capture)));
+    s.mouse.clear();
+    let l = painter.layout(&s)?;
     assert!(l.chips[0][0].text.is_empty());
-    assert!(l.chips[0][2].area.left >= 190.);
+    assert_eq!(l.chips[0][2].area, wanted.area);
     assert!(!s.startup);
     assert_eq!(client_size(192), (1060, 536));
     Ok(())

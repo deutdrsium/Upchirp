@@ -232,11 +232,7 @@ impl Painter {
                 for f in FEATURES {
                     let y = 34. + 48. * f as usize as f32;
                     let (active, wanted) = s.key(f);
-                    let mouse = if f == Capture && (!active.is_empty() || wanted.is_empty()) {
-                        &s.mouse[..]
-                    } else {
-                        ""
-                    };
+                    let mouse = if f == Capture { s.mouse.as_str() } else { "" };
                     let mut chips = [mouse, active, wanted].map(|text| Chip {
                         area: Rect::default(),
                         text: compact(text),
