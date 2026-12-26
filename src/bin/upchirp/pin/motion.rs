@@ -3,6 +3,7 @@ use std::time::Instant;
 
 const N: usize = 96;
 pub(super) const OFFSET: f64 = 17.;
+const REVEAL: Duration = Duration::from_millis(250);
 const HZ: u128 = 360;
 const SECOND: u128 = 1_000_000_000;
 
@@ -37,6 +38,7 @@ impl CardPose {
 }
 
 pub(super) struct RackFrame {
+    pub offset: f64,
     pub nodes: [(f64, f64); N + 1],
     pub cards: Vec<CardPose>,
 }
@@ -45,7 +47,10 @@ impl RackFrame {
     pub fn hit(&self, board: &Board, p: POINT) -> Option<usize> {
         let rack = board.visible_rack()?;
         let x = (p.x - rack.left) as f64 / board.scale();
-        let y = (p.y - rack.top) as f64 / board.scale();
+        if p.y < rack.top {
+            return None;
+        }
+        let y = (p.y - rack.top) as f64 / board.scale() - self.offset;
         self.cards
             .iter()
             .zip(&board.items[board.visible()])
@@ -62,6 +67,10 @@ pub(super) struct Motion {
     v: [f64; N + 1],
     load: [f64; N + 1],
     rest: [f64; N + 1],
+    pub closing: bool,
+    shown: Duration,
+    slide: Option<Instant>,
+    travel: f64,
     last: Option<Instant>,
     remainder: u128,
     page: usize,
@@ -72,7 +81,12 @@ pub(super) struct Motion {
 impl Default for Motion {
     fn default() -> Self {
         Self {
+            closing: false,
+            shown: Duration::ZERO,
+            slide: None,
+            travel: 0.,
             frame: RackFrame {
+                offset: 0.,
                 nodes: [(0., 34.); N + 1],
                 cards: Vec::new(),
             },
@@ -90,17 +104,27 @@ impl Default for Motion {
 
 impl Motion {
     pub fn active(&self) -> bool {
-        self.last.is_some()
+        self.slide.is_some() || self.last.is_some()
     }
 
     pub fn sync(&mut self, board: &Board, animate: bool, now: Instant) {
         let dropped = self.drop_velocity.take();
         let Some(rack) = board.visible_rack() else {
+            self.closing = false;
             self.settle();
             self.frame.cards.clear();
             self.frame.nodes[N].0 = 0.;
             return;
         };
+        if self.frame.nodes[N].0 == 0. {
+            self.shown = Duration::ZERO;
+        }
+        if self.shown.is_zero() || self.shown == REVEAL {
+            self.travel = if board.count == 0 { 46. } else { 210. };
+        }
+        if animate {
+            self.slide_to_target(now);
+        }
         let width = size(rack).0 as f64 / board.scale();
         let page = board.visible();
         let resize = self.frame.nodes[N].0 != width || page.start != self.page;
@@ -183,8 +207,10 @@ impl Motion {
                 slope -= (0.0015 + self.load[i]) / 0.2;
             }
         }
-        if resize || !animate {
+        if !animate {
             self.settle();
+        } else if resize {
+            self.balance();
         } else {
             self.last.get_or_insert(now);
             self.positions();
@@ -202,7 +228,27 @@ impl Motion {
         }
     }
 
+    fn slide_to_target(&mut self, now: Instant) {
+        let target = if self.closing { Duration::ZERO } else { REVEAL };
+        if self.shown == target {
+            self.slide = None;
+            if self.closing {
+                self.balance();
+            }
+        } else {
+            self.slide.get_or_insert(now);
+        }
+        self.frame.offset = -self.travel * (1. - self.shown.div_duration_f64(REVEAL)).powi(2);
+    }
+
     pub fn settle(&mut self) {
+        self.slide = None;
+        self.shown = REVEAL;
+        self.frame.offset = 0.;
+        self.balance();
+    }
+
+    fn balance(&mut self) {
         self.last = None;
         self.remainder = 0;
         self.substep = 0;
@@ -221,12 +267,25 @@ impl Motion {
     }
 
     pub fn advance(&mut self, now: Instant) {
+        if let Some(start) = self.slide {
+            // A cold render target or DXGI startup can consume the entire transition.
+            let dt = now
+                .saturating_duration_since(start)
+                .min(Duration::from_millis(33));
+            self.shown = if self.closing {
+                self.shown.saturating_sub(dt)
+            } else {
+                (self.shown + dt).min(REVEAL)
+            };
+            self.slide = Some(now);
+            self.slide_to_target(now);
+        }
         let Some(last) = self.last else {
             return;
         };
         let elapsed = now.saturating_duration_since(last);
         if elapsed > Duration::from_millis(250) {
-            self.settle();
+            self.balance();
             return;
         }
         self.last = Some(now);
@@ -275,7 +334,7 @@ impl Motion {
                     c.phase == Phase::Perched && c.omega.abs() < 0.0003 && c.angle.abs() < 0.002
                 })
             {
-                self.settle();
+                self.balance();
                 return;
             }
         }
@@ -324,7 +383,7 @@ mod tests {
                     }
                     let mut m = Motion::default();
                     let now = Instant::now();
-                    m.sync(&b, true, now);
+                    m.sync(&b, false, now);
                     b.count = n;
                     m.sync(&b, true, now);
                     let mut lowest = 0f64;
@@ -426,7 +485,7 @@ mod tests {
         let mut m = Motion::default();
         let mut b = board();
         let now = Instant::now();
-        m.sync(&b, true, now);
+        m.sync(&b, false, now);
         b.count = 1;
         m.sync(&b, true, now);
         m.advance(now + Duration::from_millis(190));
@@ -499,6 +558,11 @@ mod tests {
         b.dpi = 96;
         b.reflow(|_| Some(rect(50, 0, 864, 720)));
         m.sync(&b, true, now);
+        assert!(m.active());
+        assert_eq!(m.frame.hit(&b, POINT { x: 158, y: 90 }), None);
+        for tick in 1..=16 {
+            m.advance(now + Duration::from_millis(tick * 17));
+        }
         assert!(!m.active());
         assert_eq!(m.frame.nodes[N], (864., 34.));
         assert_eq!(m.frame.hit(&b, POINT { x: 158, y: 90 }), Some(0));

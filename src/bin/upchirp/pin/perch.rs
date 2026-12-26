@@ -279,14 +279,15 @@ impl Rack {
             sink.Close()?;
             t.BeginDraw();
             t.Clear(None);
-            transform(t, 0., 0., 0., 1., (0., 0.));
+            let offset = frame.offset as f32;
+            transform(t, 0., offset, 0., 1., (0., 0.));
             self.brush.SetColor(&color(self.theme.rope));
             t.DrawGeometry(&rope, &self.brush, self.theme.rope_width, &self.round);
             for pose in &frame.cards {
-                self.draw_card(pose);
+                self.draw_card(pose, offset);
             }
             if let Some(indicator) = &self.indicator {
-                transform(t, 0., 0., 0., 1., (0., 0.));
+                transform(t, 0., offset, 0., 1., (0., 0.));
                 t.DrawBitmap(
                     &indicator.bitmap,
                     Some(&indicator.bounds),
@@ -299,9 +300,9 @@ impl Rack {
         }
     }
 
-    fn draw_card(&self, p: &CardPose) {
+    fn draw_card(&self, p: &CardPose, offset: f32) {
         let (t, b, h) = (&self.target, &self.brush, self.theme);
-        let (x, y, progress) = (p.x as f32, p.y as f32, p.progress as f32);
+        let (x, y, progress) = (p.x as f32, p.y as f32 + offset, p.progress as f32);
         let dir = if p.id % 2 == 1 { -1. } else { 1. };
         let (dx, dy, tilt, fade) = match p.phase {
             Phase::Perched => (0., 0., 0., 0.),

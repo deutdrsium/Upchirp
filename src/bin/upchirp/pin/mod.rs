@@ -273,16 +273,16 @@ impl Pins {
         }
     }
     pub fn down(&self) -> bool {
-        self.board.visible_rack().is_some()
+        self.board.visible_rack().is_some() && !self.motion.closing
     }
     pub fn toggle(&mut self) -> Result<()> {
         if self.rope {
             self.stop();
-            if self.down() {
-                self.board.rack = None;
-            } else {
+            if self.board.visible_rack().is_none() {
                 self.board.rack = Some(screen(&mut self.board)?);
                 self.board.hidden = false;
+            } else {
+                self.motion.closing = !self.motion.closing;
             }
             self.refresh();
         }
@@ -338,6 +338,7 @@ impl Pins {
             b.dpi = rack_dpi(monitor);
             b.rack = Some(strip(work, b.dpi));
         }
+        self.motion.closing = false;
         b.hang(item);
         self.refresh();
         let aborted = cancelled();
@@ -416,6 +417,10 @@ impl Pins {
     }
 
     fn present(&mut self) {
+        if self.motion.closing && !self.motion.active() {
+            self.board.rack = None;
+            self.motion.sync(&self.board, false, Instant::now());
+        }
         if let Some(bounds) = self.board.visible_rack() {
             if paint::Surface::present(
                 &mut self.surface,
@@ -431,8 +436,8 @@ impl Pins {
             }
             self.surface = None;
             self.clock = None;
-            self.motion.settle();
             self.board.rack = None;
+            self.motion.sync(&self.board, false, Instant::now());
         }
         self.rack.hide();
     }
@@ -491,7 +496,7 @@ impl Pins {
                 !self.surface.as_ref().is_some_and(|s| {
                     s.painter.on_indicator(
                         (msg.pt.x - r.left) as f32 / scale,
-                        (msg.pt.y - r.top) as f32 / scale,
+                        (msg.pt.y - r.top) as f32 / scale - self.motion.frame.offset as f32,
                     )
                 })
             })
@@ -600,7 +605,7 @@ impl Pins {
                 WM_MOUSEMOVE if self.drag.is_some() => self.drag_to(msg.pt, msg.wParam.0 & 1 != 0),
                 CLOSE if rack => {
                     self.stop();
-                    self.board.rack = None;
+                    self.motion.closing = true;
                     self.refresh();
                 }
                 _ if self.drag.is_none() => {
@@ -753,7 +758,17 @@ fn closing_and_dropping_release_hidden_windows() -> Result<()> {
     assert!(!pins.motion.active() && pins.clock.is_none());
     assert_eq!(pins.board.count, 11);
     pins.board.page = 0;
-    pins.motion.sync(&pins.board, false, Instant::now());
+    let now = Instant::now();
+    pins.motion.sync(&pins.board, true, now);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    pins.clock = Some(tx);
+    for tick in 1..=10 {
+        pins.next_frame();
+        rx.try_recv().unwrap();
+        pins.motion.advance(now + Duration::from_millis(tick * 25));
+    }
+    pins.next_frame();
+    assert!(pins.clock.is_none());
     let mut msg = MSG {
         hwnd: pins.rack.0,
         message: WM_LBUTTONDOWN,

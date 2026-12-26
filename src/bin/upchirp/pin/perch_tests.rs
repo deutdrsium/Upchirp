@@ -114,7 +114,11 @@ fn rack_six_4k() -> Result<()> {
             ..Default::default()
         })
         .collect();
-    let mut frame = RackFrame { nodes, cards };
+    let mut frame = RackFrame {
+        nodes,
+        cards,
+        offset: 0.,
+    };
     let images: Vec<_> = (0..6).map(|_| thin_lines()).collect();
     let mut rack = Rack::new(192, false)?;
     offscreen(3840, 420, |dc, r| {
@@ -154,6 +158,7 @@ fn rack_six_4k() -> Result<()> {
 fn absent_and_removed_sources_are_not_cached() -> Result<()> {
     let mut rack = Rack::new(144, true)?;
     let mut frame = RackFrame {
+        offset: 0.,
         nodes: std::array::from_fn(|i| (i as f64 * 4., 34.)),
         cards: vec![CardPose {
             id: 1,
@@ -186,6 +191,7 @@ fn page_alpha_and_hit_area() -> Result<()> {
         let (w, h) = (384 * dpi as i32 / 96, 220 * dpi as i32 / 96);
         let mut rack = Rack::new(dpi, dark)?;
         let frame = RackFrame {
+            offset: 0.,
             nodes: std::array::from_fn(|i| (i as f64 * 4., 34.)),
             cards: vec![],
         };
@@ -213,6 +219,7 @@ fn page_alpha_and_hit_area() -> Result<()> {
 #[test]
 fn one_page_matches_unlabelled_rack() -> Result<()> {
     let frame = RackFrame {
+        offset: 0.,
         nodes: std::array::from_fn(|i| (i as f64 * 4., 34.)),
         cards: vec![CardPose {
             id: 1,
@@ -243,6 +250,141 @@ fn one_page_matches_unlabelled_rack() -> Result<()> {
 }
 
 #[test]
+fn hidden_rack_reveal() -> Result<()> {
+    let window = Window(unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )?
+    });
+    let dir = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    for (count, dpi) in [(0, 96), (1, 144), (4, 192)] {
+        let mut board = Board::default();
+        board.dpi = dpi;
+        let (w, h) = (600 * dpi as i32 / 96, 288 * dpi as i32 / 96);
+        let r = rect(-w, -80, w, h);
+        board.rack = Some(r);
+        for id in 1..=count {
+            board.hang(Item::new(Window(HWND::default()), sample(id)));
+        }
+        board.page = 0;
+        let mut cache = None;
+        let mut render = |m: &Motion, name: &str| -> Result<Vec<u8>> {
+            Surface::present(&mut cache, window.0, r, &board, m, false)?;
+            let s = cache.as_ref().unwrap();
+            let mut bm = BITMAP::default();
+            let mut data = vec![0; (w * h * 4) as usize];
+            unsafe {
+                assert!(!IsWindowVisible(window.0).as_bool());
+                GdiFlush().ok()?;
+                assert_ne!(
+                    GetObjectW(
+                        s.bitmap.into(),
+                        size_of::<BITMAP>() as i32,
+                        Some((&raw mut bm).cast())
+                    ),
+                    0
+                );
+                std::ptr::copy_nonoverlapping(
+                    bm.bmBits.cast(),
+                    data.as_mut_ptr(),
+                    (w * s.height * 4) as usize,
+                );
+            }
+            for p in data.chunks_exact_mut(4) {
+                p.swap(0, 2);
+                for c in 0..3 {
+                    p[c] += ((255 - p[3]) as u16 * 205 / 255) as u8;
+                }
+                p[3] = 255;
+            }
+            let file = std::fs::File::create(dir.join(format!("reveal-{count}-{dpi}-{name}.png")))
+                .unwrap();
+            let mut encoder = png::Encoder::new(file, w as u32, h as u32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&data)
+                .unwrap();
+            Ok(data)
+        };
+        let mut m = Motion::default();
+        let mut now = Instant::now();
+        m.sync(&board, true, now);
+        assert!(m.active());
+        let first = render(&m, "start")?;
+        assert!(first.chunks_exact(4).all(|p| p == [205, 205, 205, 255]));
+        for ms in [500, 32, 30, 30] {
+            now += Duration::from_millis(ms);
+            m.advance(now);
+        }
+        let middle = render(&m, "mid")?;
+        assert!(middle != first);
+        let offset = m.frame.offset;
+        if let Some(c) = m.frame.cards.first() {
+            let p = POINT {
+                x: r.left + (c.x * board.scale()) as i32,
+                y: r.top + ((c.y + offset + 25.) * board.scale()) as i32,
+            };
+            assert_eq!(m.frame.hit(&board, p), Some(0));
+        }
+        m.closing = true;
+        m.sync(&board, true, now);
+        assert_eq!(offset, m.frame.offset);
+        now += Duration::from_millis(20);
+        m.advance(now);
+        assert!(m.frame.offset < offset);
+        m.closing = false;
+        m.sync(&board, true, now);
+        for i in 0..=15 {
+            now += Duration::from_millis(20);
+            m.advance(now);
+            if i == 0 {
+                assert!(render(&m, "reverse")? == middle);
+            }
+        }
+        assert!(!m.active());
+        let end = render(&m, "end")?;
+        assert!(end != middle && end != first);
+        m.closing = true;
+        m.sync(&board, true, now);
+        for _ in 0..10 {
+            now += Duration::from_millis(25);
+            m.advance(now);
+        }
+        assert!(!m.active() && render(&m, "closed")? == first);
+        m.sync(&Board::default(), true, now);
+        m.sync(&board, true, now);
+        assert!(m.active() && render(&m, "reopen")? == first);
+        for _ in 0..5 {
+            now += Duration::from_millis(25);
+            m.advance(now);
+        }
+        assert!(render(&m, "reopen-mid")? == middle);
+        m.sync(&board, false, now);
+        assert!(!m.active() && render(&m, "disabled")? == end);
+    }
+    Ok(())
+}
+
+#[test]
 fn rack_offscreen() -> Result<()> {
     let nodes = std::array::from_fn(|i| {
         let x = i as f64 * 9. - 2.;
@@ -269,7 +411,11 @@ fn rack_offscreen() -> Result<()> {
             }
         })
         .collect();
-    let frame = RackFrame { nodes, cards };
+    let frame = RackFrame {
+        nodes,
+        cards,
+        offset: 0.,
+    };
     let images = [sample(1), sample(2), sample(3), thin_lines()];
     for (dark, name, background) in [(false, "light", 0xb9c6cbu32), (true, "dark", 0x20282d)] {
         for scale in [1, 2] {
