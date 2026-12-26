@@ -253,6 +253,9 @@ impl Pins {
                 }
             }
         }
+        if !self.through_registered {
+            self.board.through = false;
+        }
         self.rope = p.enabled(Feature::Rope);
         if !self.rope {
             self.board.rack = None;
@@ -736,6 +739,19 @@ fn closing_and_dropping_release_hidden_windows() -> Result<()> {
             },
         ));
     }
+    assert!(pins.occupied(Feature::Pin) && pins.occupied(Feature::Rope));
+    pins.board.through = true;
+    let prefs = Preferences {
+        theme: Some(view::ui::Theme::Dark),
+        animation: false,
+        ..Default::default()
+    };
+    pins.board.hidden = true;
+    pins.configure(&prefs);
+    pins.board.hidden = false;
+    assert!(pins.dark && !pins.board.through);
+    assert!(!pins.motion.active() && pins.clock.is_none());
+    assert_eq!(pins.board.count, 11);
     pins.board.page = 0;
     pins.motion.sync(&pins.board, false, Instant::now());
     let mut msg = MSG {
