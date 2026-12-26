@@ -4,7 +4,11 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 
+[features]
+ocr = ["dep:upchirp-ocr", "windows/ApplicationModel_DataTransfer"]
+
 [dependencies]
+upchirp-ocr = { path = "modules/ocr", optional = true }
 png = "0.18"
 
 [dependencies.windows]
