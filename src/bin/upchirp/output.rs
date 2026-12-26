@@ -1,9 +1,15 @@
 use super::*;
 use std::{ffi::OsString, fs, io::Write, os::windows::ffi::OsStringExt, path::Path};
-use windows::Win32::{
-    System::{DataExchange::*, Memory::*},
-    UI::Controls::Dialogs::*,
+#[cfg(not(test))]
+use windows::Win32::System::DataExchange::*;
+#[cfg(test)]
+mod clipboard_tests;
+#[cfg(test)]
+use clipboard_tests::{
+    CloseClipboard, EmptyClipboard, GlobalAlloc, GlobalFree, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
+use windows::Win32::{System::Memory::*, UI::Controls::Dialogs::*};
 
 pub struct Image {
     pub bounds: RECT,
@@ -42,8 +48,8 @@ pub fn crop(screens: &[Image], bounds: RECT) -> Result<Image> {
     Ok(Image { bounds, pixels })
 }
 
-struct Dib(HGLOBAL);
-impl Drop for Dib {
+struct GlobalData(HGLOBAL);
+impl Drop for GlobalData {
     fn drop(&mut self) {
         unsafe {
             let _ = GlobalFree(Some(self.0));
@@ -51,7 +57,7 @@ impl Drop for Dib {
     }
 }
 
-fn dib(image: &Image) -> Result<Dib> {
+fn dib(image: &Image) -> Result<GlobalData> {
     let (w, h) = dimensions(image.bounds)?;
     if image.pixels.len() != w * h * 4 {
         return Err(E_INVALIDARG.into());
@@ -65,7 +71,7 @@ fn dib(image: &Image) -> Result<Dib> {
         ..Default::default()
     };
     unsafe {
-        let data = Dib(GlobalAlloc(
+        let data = GlobalData(GlobalAlloc(
             GMEM_MOVEABLE,
             header.biSize as usize + image.pixels.len(),
         )?);
@@ -101,20 +107,28 @@ fn retry_open(mut open: impl FnMut() -> Result<()>) -> Result<()> {
 
 pub fn copy(hwnd: HWND, image: &Image) -> Result<()> {
     const CF_DIB: u32 = 8;
-    let data = dib(image)?;
     unsafe {
-        retry_open(|| OpenClipboard(Some(hwnd)))?;
-        let set = if cancelled() {
-            Err(E_ABORT.into())
-        } else {
-            EmptyClipboard().and_then(|_| SetClipboardData(CF_DIB, Some(HANDLE(data.0.0))))
+        let register = |name: PCWSTR| match RegisterClipboardFormatW(name) {
+            0 => Err(Error::from_thread()),
+            id => Ok(id),
         };
-        if set.is_ok() {
-            std::mem::forget(data);
-        }
-        let close = CloseClipboard();
-        set?;
-        close
+        let cloud = register(w!("CanUploadToCloudClipboard"))?;
+        let history = register(w!("CanIncludeInClipboardHistory"))?;
+        let zero = || GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size_of::<u32>()).map(GlobalData);
+        let items = [(cloud, zero()?), (history, zero()?), (CF_DIB, dib(image)?)];
+        retry_open(|| OpenClipboard(Some(hwnd)))?;
+        let set = (|| -> Result<()> {
+            if cancelled() {
+                return Err(E_ABORT.into());
+            }
+            EmptyClipboard()?;
+            for (format, data) in items {
+                SetClipboardData(format, Some(HANDLE(data.0.0)))?;
+                std::mem::forget(data);
+            }
+            Ok(())
+        })();
+        set.and(CloseClipboard())
     }
 }
 
@@ -200,7 +214,7 @@ pub fn save(hwnd: HWND, image: Image, directory: Option<&Path>) -> Result<bool> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn sample() -> Image {
+    pub(super) fn sample() -> Image {
         Image {
             bounds: RECT {
                 left: -1,
