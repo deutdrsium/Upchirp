@@ -180,6 +180,69 @@ fn absent_and_removed_sources_are_not_cached() -> Result<()> {
 }
 
 #[test]
+fn page_alpha_and_hit_area() -> Result<()> {
+    for (dpi, dark) in [(96, false), (144, true), (192, false)] {
+        let scale = dpi as f32 / 96.;
+        let (w, h) = (384 * dpi as i32 / 96, 220 * dpi as i32 / 96);
+        let mut rack = Rack::new(dpi, dark)?;
+        let frame = RackFrame {
+            nodes: std::array::from_fn(|i| (i as f64 * 4., 34.)),
+            cards: vec![],
+        };
+        rack.page = Some(Page {
+            current: 2,
+            total: 3,
+            rest_y: 34.,
+        });
+        let pixels = offscreen(w, h, |dc, r| rack.draw(dc, r, &frame, |_| None))?;
+        let y = 34. + rack.theme.top + rack.theme.height + 14. + 12.;
+        let alpha =
+            |x: f32| pixels[4 * ((y * scale) as usize * w as usize + (x * scale) as usize) + 3];
+        assert_eq!(alpha(192.), 255);
+        assert!(rack.on_indicator(192., y));
+        let bounds = rack.indicator.as_ref().unwrap().bounds;
+        for x in [bounds.left - 2., bounds.right + 2.] {
+            assert_eq!(alpha(x), 0);
+            assert!(!rack.on_indicator(x, y));
+        }
+        assert!(alpha(bounds.left + 10.) > 0 && alpha(bounds.left + 10.) < 255);
+    }
+    Ok(())
+}
+
+#[test]
+fn one_page_matches_unlabelled_rack() -> Result<()> {
+    let frame = RackFrame {
+        nodes: std::array::from_fn(|i| (i as f64 * 4., 34.)),
+        cards: vec![CardPose {
+            id: 1,
+            x: 192.,
+            y: 34.,
+            ..Default::default()
+        }],
+    };
+    let image = sample(1);
+    let mut rack = Rack::new(96, false)?;
+    let mut render = |page| {
+        offscreen(384, 204, |dc, client| {
+            rack.page = page;
+            rack.draw(dc, client, &frame, |_| Some(&image))?;
+            assert_eq!(rack.indicator.is_some(), page.is_some_and(|p| p.total > 1));
+            Ok(())
+        })
+    };
+    let original = render(None)?;
+    let page = Page {
+        current: 1,
+        total: 2,
+        rest_y: 34.,
+    };
+    assert!(original != render(Some(page))?);
+    assert!(original == render(Some(Page { total: 1, ..page }))?);
+    Ok(())
+}
+
+#[test]
 fn rack_offscreen() -> Result<()> {
     let nodes = std::array::from_fn(|i| {
         let x = i as f64 * 9. - 2.;

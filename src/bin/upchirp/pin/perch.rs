@@ -13,6 +13,10 @@ use bitmap::{card, shadow};
 mod tests;
 
 struct Theme {
+    panel: u32,
+    outline: Option<u32>,
+    ink: u32,
+    sub: u32,
     rope: u32,
     frame: u32,
     shadow: u32,
@@ -41,6 +45,10 @@ struct Theme {
 }
 
 const LIGHT: Theme = Theme {
+    panel: 0xfbfcfc,
+    outline: None,
+    ink: 0x22343c,
+    sub: 0x5c7079,
     rope: 0x4a5d65,
     frame: 0xffffff,
     shadow: 0x1b2f3838,
@@ -68,6 +76,10 @@ const LIGHT: Theme = Theme {
     drop: 26.,
 };
 const DARK: Theme = Theme {
+    panel: 0x16242a,
+    outline: Some(0x2a3c44),
+    ink: 0xdde7ea,
+    sub: 0x8fa3ab,
     rope: 0x9db0b8,
     frame: 0xdde7ea,
     shadow: 0x00000077,
@@ -144,7 +156,12 @@ fn ease(p: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
     cubic((lo + hi) * 0.5, y1, y2)
 }
 
+#[path = "perch_page.rs"]
+mod page;
+
 pub(in super::super) struct Rack {
+    pub(super) page: Option<Page>,
+    indicator: Option<page::Indicator>,
     theme: &'static Theme,
     factory: ID2D1Factory,
     target: ID2D1DCRenderTarget,
@@ -162,6 +179,13 @@ const FORMAT: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT {
 };
 
 impl Rack {
+    pub(in super::super) fn on_indicator(&self, x: f32, y: f32) -> bool {
+        self.indicator.as_ref().is_some_and(|i| {
+            let r = i.bounds;
+            (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+        })
+    }
+
     pub(in super::super) fn new(dpi: u32, dark: bool) -> Result<Self> {
         let theme = if dark { &DARK } else { &LIGHT };
         unsafe {
@@ -199,8 +223,17 @@ impl Rack {
                 s.AddBezier(&curve(12., 13., 19., 11.5, 26., 14.5));
                 s.AddBezier(&curve(22.5, 20., 16., 22., 9., 20.));
             })?;
-            let shadow = shadow(&target, theme, dpi as f32)?;
+            let shadow = shadow(
+                &target,
+                theme.width,
+                theme.height,
+                theme.blur,
+                theme.shadow,
+                dpi as f32,
+            )?;
             Ok(Self {
+                page: None,
+                indicator: None,
                 theme,
                 factory,
                 target,
@@ -221,9 +254,10 @@ impl Rack {
         frame: &RackFrame,
         source: impl Fn(u64) -> Option<&'a Image>,
     ) -> Result<()> {
-        let t = &self.target;
         unsafe {
-            t.BindDC(dc, &client)?;
+            self.target.BindDC(dc, &client)?;
+            self.prepare_indicator()?;
+            let t = &self.target;
             self.images
                 .retain(|id, _| frame.cards.iter().any(|c| c.id == *id));
             for pose in &frame.cards {
@@ -250,6 +284,16 @@ impl Rack {
             t.DrawGeometry(&rope, &self.brush, self.theme.rope_width, &self.round);
             for pose in &frame.cards {
                 self.draw_card(pose);
+            }
+            if let Some(indicator) = &self.indicator {
+                transform(t, 0., 0., 0., 1., (0., 0.));
+                t.DrawBitmap(
+                    &indicator.bitmap,
+                    Some(&indicator.bounds),
+                    1.,
+                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                );
             }
             t.EndDraw(None, None)
         }

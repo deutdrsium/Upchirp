@@ -5,6 +5,13 @@ mod perch;
 use super::motion::{CardPose, Phase, RackFrame};
 pub(super) use perch::Rack;
 
+#[derive(Clone, Copy)]
+struct Page {
+    current: usize,
+    total: usize,
+    rest_y: f32,
+}
+
 pub(super) fn thumbnail(original: &Image) -> Image {
     let (w, h) = size(original.bounds);
     let ratio = (140.0 / w as f64).min(96.0 / h as f64).min(1.0);
@@ -66,7 +73,8 @@ pub(super) struct Surface {
     height: i32,
     dpi: u32,
     dark: bool,
-    painter: Rack,
+    pub(super) painter: Rack,
+    page_key: (usize, usize, usize),
 }
 
 impl Drop for Surface {
@@ -77,6 +85,79 @@ impl Drop for Surface {
             let _ = DeleteDC(self.dc);
         }
     }
+}
+
+#[test]
+fn page_uses_visible_capacity_and_resting_rope() -> Result<()> {
+    let mut board = Board::default();
+    board.rack = Some(rect(0, 0, 1080, 288));
+    board.dpi = 96;
+    board.items = (0..11)
+        .map(|_| {
+            Item::new(
+                Window(HWND::default()),
+                Image {
+                    bounds: rect(0, 0, 1, 1),
+                    pixels: vec![0; 4],
+                },
+            )
+        })
+        .collect();
+    board.count = board.items.len();
+    let mut surface = Surface::new((1080, 288), 96, false)?;
+    surface.update_page(&board);
+    let first = surface.painter.page.unwrap();
+    assert_eq!((first.current, first.total), (1, 3));
+    let mut motion = Motion::default();
+    motion.sync(&board, false, Instant::now());
+    let center = POINT {
+        x: 540,
+        y: (first.rest_y + 107. + 12.) as i32,
+    };
+    assert_eq!(motion.frame.hit(&board, center), None);
+    assert!(board.turn(-1));
+    surface.update_page(&board);
+    let last = surface.painter.page.unwrap();
+    assert_eq!((last.current, last.total), (3, 3));
+    assert!((last.rest_y - 52.72).abs() < 0.001);
+    board.remove(10);
+    surface.update_page(&board);
+    let p = surface.painter.page.unwrap();
+    assert_eq!((p.current, p.total), (2, 2));
+    assert!(board.turn(1));
+    for (dpi, width, total) in [
+        (96, 1080, 2),
+        (144, 1080, 4),
+        (192, 1080, 5),
+        (192, 2560, 2),
+    ] {
+        board.dpi = dpi;
+        board.reflow(|_| Some(rect(-width, -300, width, 1080)));
+        surface.update_page(&board);
+        let p = surface.painter.page.unwrap();
+        assert_eq!((p.current, p.total), (1, total));
+    }
+    while board.count > 6 {
+        board.remove(0);
+    }
+    surface.update_page(&board);
+    assert!(surface.painter.page.is_none());
+    let item = board.remove(0);
+    board.hang(item);
+    board.hang(Item::new(
+        Window(HWND::default()),
+        Image {
+            bounds: rect(0, 0, 1, 1),
+            pixels: vec![0; 4],
+        },
+    ));
+    surface.update_page(&board);
+    let p = surface.painter.page.unwrap();
+    assert_eq!((p.current, p.total), (2, 2));
+    board.place(6, POINT { x: 100, y: 100 }, rect(0, 0, 1, 1));
+    surface.update_page(&board);
+    assert!(surface.painter.page.is_none());
+    Ok(())
 }
 
 #[test]
@@ -144,8 +225,30 @@ impl Surface {
                 dpi,
                 dark,
                 painter,
+                page_key: (0, 0, 0),
             })
         }
+    }
+
+    fn update_page(&mut self, board: &Board) {
+        let visible = board.visible();
+        let capacity = board.capacity();
+        let key = (board.count, visible.start, capacity);
+        if self.page_key == key {
+            return;
+        }
+        self.page_key = key;
+        self.painter.page = if visible.len() == board.count {
+            None
+        } else {
+            let mut resting = Motion::default();
+            resting.sync(board, false, Instant::now());
+            Some(Page {
+                current: visible.start / capacity + 1,
+                total: board.count.div_ceil(capacity),
+                rest_y: resting.frame.nodes.iter().map(|p| p.1).fold(0., f64::max) as f32,
+            })
+        };
     }
 
     pub fn present(
@@ -164,12 +267,14 @@ impl Surface {
             *cache = Some(Self::new(size(bounds), dpi, dark)?);
         }
         let s = cache.as_mut().unwrap();
+        s.update_page(board);
         let frame = &motion.frame;
         let max_y = frame
             .nodes
             .iter()
             .map(|p| p.1)
             .chain(frame.cards.iter().map(|c| c.y))
+            .chain(s.painter.page.map(|p| p.rest_y as f64))
             .fold(34., f64::max);
         let needed = (((max_y + 170.) * board.scale()).ceil() as i32).min(s.bounds.1);
         s.height = if motion.active() {
@@ -189,7 +294,9 @@ impl Surface {
             if e.code() != D2DERR_RECREATE_TARGET {
                 return Err(e);
             }
+            let page = s.painter.page;
             s.painter = Rack::new(dpi, dark)?;
+            s.painter.page = page;
             s.painter.draw(s.dc, client, frame, source)?;
         }
         unsafe {

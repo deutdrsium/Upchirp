@@ -453,7 +453,16 @@ impl Pins {
     pub fn handle(&mut self, msg: &MSG, selecting: bool) -> bool {
         let rack = msg.hwnd == self.rack.0;
         let index = if rack {
-            self.motion.frame.hit(&self.board, msg.pt)
+            self.motion.frame.hit(&self.board, msg.pt).filter(|_| {
+                let r = self.board.rack.unwrap();
+                let scale = self.board.scale() as f32;
+                !self.surface.as_ref().is_some_and(|s| {
+                    s.painter.on_indicator(
+                        (msg.pt.x - r.left) as f32 / scale,
+                        (msg.pt.y - r.top) as f32 / scale,
+                    )
+                })
+            })
         } else {
             self.board.items.iter().position(|p| p.window.0 == msg.hwnd)
         };
@@ -673,6 +682,55 @@ fn closing_and_dropping_release_hidden_windows() -> Result<()> {
         assert!(IsWindow(Some(second)).as_bool());
         drop(board);
         assert!(!IsWindow(Some(second)).as_bool());
+    }
+    let mut pins = Pins {
+        surface: None,
+        dark: false,
+        motion: Motion::default(),
+        clock: None,
+        generation: 0,
+        wheel: 0,
+        through_registered: false,
+        rack: Window::new()?,
+        board: Board::default(),
+        drag: None,
+    };
+    pins.board.rack = Some(rect(-1080, 0, 1080, 288));
+    for _ in 0..11 {
+        pins.board.hang(Item::new(
+            Window::new()?,
+            Image {
+                bounds: rect(0, 0, 1, 1),
+                pixels: vec![0; 4],
+            },
+        ));
+    }
+    pins.board.page = 0;
+    pins.motion.sync(&pins.board, false, Instant::now());
+    let mut msg = MSG {
+        hwnd: pins.rack.0,
+        message: WM_LBUTTONDOWN,
+        pt: POINT { x: -540, y: 180 },
+        ..Default::default()
+    };
+    assert!(pins.handle(&msg, false));
+    assert!(pins.drag.is_none());
+    assert_eq!(pins.board.page, 0);
+    // Exercise the message path without presenting the layered window.
+    pins.board.hidden = true;
+    for (message, wparam, page) in [
+        (WM_MOUSEWHEEL, (-60i16 as u16 as usize) << 16, 0),
+        (WM_MOUSEWHEEL, (-60i16 as u16 as usize) << 16, 1),
+        (WM_LBUTTONDOWN, 5, 2),
+        (WM_LBUTTONDOWN, 5, 0),
+        (WM_MOUSEWHEEL, 120 << 16, 2),
+    ] {
+        msg.message = message;
+        msg.wParam = WPARAM(wparam);
+        assert!(pins.handle(&msg, false));
+        assert_eq!(pins.board.page, page);
+        assert!(pins.drag.is_none());
+        assert!(!unsafe { IsWindowVisible(pins.rack.0) }.as_bool());
     }
     Ok(())
 }

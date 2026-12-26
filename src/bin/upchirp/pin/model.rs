@@ -165,7 +165,7 @@ impl Board {
         self.dpi.max(96) as f64 / 96.
     }
 
-    fn capacity(&self) -> usize {
+    pub fn capacity(&self) -> usize {
         self.rack.map_or(6, |r| {
             ((size(r).0 as f64 / self.scale() / 200.) as usize).clamp(1, 6)
         })
