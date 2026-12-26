@@ -134,6 +134,13 @@ fn encode(image: &mut Image, out: impl Write) -> std::result::Result<(), png::En
     writer.finish()
 }
 
+#[cfg(all(test, feature = "annotate"))]
+pub(super) fn encoded_pixels(image: &mut Image) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    encode(image, &mut bytes).unwrap();
+    bytes
+}
+
 fn write_png(path: &Path, mut image: Image) -> std::io::Result<()> {
     let tmp = path.with_file_name(format!(".upchirp-{}.tmp", std::process::id()));
     if cancelled() {

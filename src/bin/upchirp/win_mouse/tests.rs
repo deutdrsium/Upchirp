@@ -1,5 +1,23 @@
 use super::*;
 
+#[test]
+#[ignore = "expected failure: consumed Escape poisons the next click"]
+fn review_escape_retry() {
+    let g = Gesture::new();
+    let mut k = Keys::default();
+    k.key(VK_LWIN, true);
+    assert!(mouse(&mut k, &g, WM_LBUTTONDOWN, A));
+    k.key(VK_ESCAPE, true);
+    assert!(g.abort());
+    g.reset();
+    k.key(VK_ESCAPE, false);
+    assert!(mouse(&mut k, &g, WM_LBUTTONUP, B));
+    assert!(
+        mouse(&mut k, &g, WM_LBUTTONDOWN, A),
+        "retry leaked to foreground"
+    );
+}
+
 const A: POINT = POINT { x: -1777, y: -403 };
 const B: POINT = POINT { x: 765, y: 99 };
 const BOUNDS: RECT = RECT {

@@ -1,5 +1,246 @@
 use super::*;
 
+#[test]
+fn review_redact_hit_order() -> Result<()> {
+    let screens = [-64, 0].map(|left| Image {
+        bounds: RECT {
+            left,
+            right: left + 64,
+            ..B
+        },
+        pixels: vec![121; 64 * 64 * 4],
+    });
+    let mut e = Editor::new(output::crop(&screens, B)?, VK_8)?;
+    let p = |x, y| POINT { x, y };
+    e.begin(p(-8, 20))?;
+    e.finish(p(7, 35))?;
+    e.key(VK_9, false, false)?;
+    e.begin(p(-16, 16))?;
+    e.finish(p(15, 39))?;
+    let pixel = |pixels: &[u8], x: usize| pixels[4 * (128 * 12 + x)];
+    assert_eq!(pixel(&e.doc.export()?, 64), 0);
+    e.key(VK_0, false, false)?;
+    e.begin(p(0, 24))?;
+    e.update(p(32, 24))?;
+    e.key(VK_ESCAPE, false, false)?;
+    assert_eq!(pixel(&e.doc.export()?, 64), 0);
+    e.begin(p(0, 24))?;
+    e.finish(p(32, 24))?;
+    let out = final_image(Some(&e), &screens, B)?;
+    assert_eq!((pixel(&out.pixels, 64), pixel(&out.pixels, 96)), (121, 0));
+    e.key(VK_Z, true, false)?;
+    assert_eq!(pixel(&e.doc.export()?, 64), 0);
+    e.key(VK_Y, true, false)?;
+    assert_eq!(e.doc.export()?, out.pixels);
+    Ok(())
+}
+
+#[test]
+fn grouped_hit_order_and_delete() -> Result<()> {
+    let mut e = Editor::new(sample(), VK_0)?;
+    for key in [VK_8, VK_3, VK_9, VK_8, VK_5, VK_9] {
+        e.key(key, false, false)?;
+        e.begin(A)?;
+        e.finish(Z)?;
+    }
+    e.key(VK_0, false, false)?;
+    for index in [3, 0, 2, 0, 1, 0] {
+        e.begin(POINT { x: -14, y: 35 })?;
+        assert_eq!(e.selected, Some(index));
+        e.key(VK_ESCAPE, false, false)?;
+        let mut remaining = e.doc.marks().to_vec();
+        remaining.remove(index);
+        e.key(VK_DELETE, false, false)?;
+        assert_eq!(e.doc.marks(), remaining);
+    }
+    Ok(())
+}
+
+#[test]
+fn review_hidden_outputs() -> Result<()> {
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            None,
+            WS_POPUP,
+            0,
+            0,
+            128,
+            64,
+            None,
+            None,
+            None,
+            None,
+        )?
+    };
+    let screens = vec![
+        Image {
+            bounds: RECT { right: 0, ..B },
+            pixels: vec![17; 64 * 64 * 4],
+        },
+        Image {
+            bounds: RECT { left: 0, ..B },
+            pixels: vec![199; 64 * 64 * 4],
+        },
+    ];
+    let view = view::View::new(hwnd, B, &screens)?;
+    let mut e = Editor::new(output::crop(&screens, B)?, VK_9)?;
+    e.begin(A)?;
+    e.finish(Z)?;
+    e.key(VK_8, false, false)?;
+    e.begin(POINT { x: -10, y: 20 })?;
+    e.finish(POINT { x: 10, y: 40 })?;
+    e.ink = Rgb(13, 47, 93);
+    e.begin(POINT { x: -32, y: 20 })?;
+    e.finish(POINT { x: -25, y: 40 })?;
+    let mut s = Shot {
+        motion: false,
+        settling: None,
+        pressed: None,
+        editor: Some(e),
+        #[cfg(feature = "ocr")]
+        review: None,
+        screens,
+        bounds: B,
+        view,
+        drag: None,
+        selected: Some(B),
+    };
+    s.redraw()?;
+    let expected = s.final_image()?;
+    for x in 54..=74 {
+        let i = 4 * (128 * 12 + x);
+        assert_eq!(&expected.pixels[i..i + 4], &[0, 0, 0, 255]);
+    }
+    let actions = [
+        Action::Copy,
+        Action::Save,
+        Action::Pin,
+        Action::Hang,
+        Action::Ocr,
+    ];
+    let mut delivered = 0;
+    for a in actions.into_iter().filter(controls::available) {
+        s.deliver(a, |action, mut image| {
+            assert_eq!(action, a);
+            assert_eq!(image.bounds, B);
+            assert_eq!(image.pixels, expected.pixels);
+            delivered += 1;
+            if action == Action::Save {
+                let bytes = output::encoded_pixels(&mut image);
+                let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+                    .read_info()
+                    .unwrap();
+                let mut rgba = vec![0; image.pixels.len()];
+                let info = reader.next_frame(&mut rgba).unwrap();
+                assert_eq!((info.width, info.height), (128, 64));
+                for (actual, [b, g, r, _]) in rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(expected.pixels.as_chunks::<4>().0)
+                {
+                    assert_eq!(*actual, [*r, *g, *b, 255]);
+                }
+                for (x, pixel) in [
+                    (0, [17, 17, 17, 255]),
+                    (34, [13, 47, 93, 255]),
+                    (54, [0, 0, 0, 255]),
+                    (64, [0, 0, 0, 255]),
+                    (74, [0, 0, 0, 255]),
+                    (127, [199, 199, 199, 255]),
+                ] {
+                    let i = 4 * (128 * 12 + x);
+                    assert_eq!(&rgba[i..i + 4], &pixel);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    assert_eq!(
+        delivered,
+        2 + 2 * usize::from(cfg!(feature = "pin")) + usize::from(cfg!(feature = "ocr"))
+    );
+    #[cfg(feature = "ocr")]
+    {
+        s.review = Some(ocr::Review::new(hwnd, expected)?);
+    }
+    s.selected = Some(RECT { left: -20, ..B });
+    #[cfg(feature = "ocr")]
+    {
+        let mut shot = Some(s);
+        assert!(!ocr::handle(hwnd, &mut shot, &mut None, &MSG::default()));
+        s = shot.unwrap();
+        assert!(s.review.is_none());
+    }
+    assert!(s.redraw().is_err());
+    for a in actions.into_iter().filter(controls::available) {
+        assert!(s.deliver(a, |_, _| -> Result<()> { panic!() }).is_err());
+    }
+    drop(s);
+    unsafe {
+        DestroyWindow(hwnd)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn review_sparse_pen_hit() -> Result<()> {
+    let mut e = Editor::new(sample(), VK_5)?;
+    e.begin(POINT { x: -40, y: 30 })?;
+    e.finish(POINT { x: 40, y: 30 })?;
+    e.key(VK_0, false, false)?;
+    e.begin(POINT { x: 0, y: 30 })?;
+    assert_eq!(e.selected, Some(0));
+    let before = e.doc.marks()[0].clone();
+    e.finish(POINT { x: -12, y: 42 })?;
+    assert_eq!(e.doc.marks(), [before.translated(-12, 12)?]);
+    e.begin(POINT { x: -12, y: 30 })?;
+    assert_eq!(e.selected, None);
+    e.begin(POINT { x: 40, y: 42 })?;
+    assert_eq!(e.selected, None);
+    e.begin(POINT { x: -12, y: 42 })?;
+    e.key(VK_ESCAPE, false, false)?;
+    e.key(VK_DELETE, false, false)?;
+    assert!(e.doc.marks().is_empty());
+    e.key(VK_Z, true, false)?;
+    assert_eq!(e.doc.marks(), [before.translated(-12, 12)?]);
+    e.key(VK_Y, true, false)?;
+    assert!(e.doc.marks().is_empty());
+    Ok(())
+}
+
+#[test]
+fn stroke_width_and_degenerate_segments() {
+    let s = Stroke {
+        color: Rgb(0, 0, 0),
+        width: 24.,
+    };
+    let p = |x, y| POINT { x, y };
+    let a = Sample {
+        at: p(10, 10),
+        pressure: None,
+    };
+    let b = Sample {
+        at: p(90, 10),
+        pressure: None,
+    };
+    for path in [vec![a], vec![a, a]] {
+        let dot = Mark::Pen(path, s);
+        assert!(hit(&dot, p(10, 21)));
+        assert!(!hit(&dot, p(20, 20)));
+    }
+    for mark in [
+        Mark::Pen(vec![a, a, b], s),
+        Mark::Highlight(vec![a.at, b.at], s),
+    ] {
+        assert!(hit(&mark, p(50, 21)));
+        assert!(!hit(&mark, p(50, 24)));
+        assert!(!hit(&mark, p(105, 10)));
+    }
+}
+
 const B: RECT = RECT {
     left: -64,
     top: 12,
