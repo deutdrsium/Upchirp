@@ -309,6 +309,10 @@ pub(super) fn handle(
         && msg.lParam.0 & (1 << 30) == 0
         && unsafe { GetKeyState(VK_CONTROL.0 as i32) } >= 0
     {
+        #[cfg(feature = "annotate")]
+        if s.editor.as_ref().is_some_and(|e| e.busy()) {
+            return false;
+        }
         if active.is_none()
             && let Some(bounds) = s.selected
         {
@@ -320,7 +324,7 @@ pub(super) fn handle(
                 alert(Some(owner), w!("选区过大，请缩小选区后重试。"));
                 return true;
             }
-            match selected_pixels(&s.screens, bounds).and_then(|image| {
+            match s.final_image().and_then(|image| {
                 let mut review = Review::new(owner, image)?;
                 review.start(ZH)?;
                 if cancelled() {
@@ -331,7 +335,7 @@ pub(super) fn handle(
                 }
                 Ok(review)
             }) {
-                Ok(review) => *active = Some(review),
+                Ok(review) => s.review = Some(review),
                 Err(_) if cancelled() => {}
                 Err(_) => alert(Some(owner), w!("无法启动文字识别，请重试。")),
             }
@@ -344,10 +348,8 @@ pub(super) fn handle(
     let hwnd = review.hwnd;
     unsafe {
         if msg.hwnd == owner && m == WM_KEYDOWN {
-            if key == VK_ESCAPE {
-                *active = None;
-            }
-            return true;
+            *active = None;
+            return key == VK_ESCAPE;
         }
         if msg.hwnd != hwnd && !IsChild(hwnd, msg.hwnd).as_bool() {
             return false;

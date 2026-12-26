@@ -124,6 +124,14 @@ impl View {
     }
 
     pub fn draw(&self, selection: Option<RECT>) -> Result<()> {
+        self.draw_with(selection, |_| Ok(()))
+    }
+
+    pub fn draw_with(
+        &self,
+        selection: Option<RECT>,
+        content: impl FnOnce(&ID2D1RenderTarget) -> Result<()>,
+    ) -> Result<()> {
         unsafe {
             let t = &self.target;
             t.BeginDraw();
@@ -140,8 +148,10 @@ impl View {
                     None,
                 );
             }
+            let drawn = content(t);
             self.overlay(selection);
             t.EndDraw(None, None)?;
+            drawn?;
             // Present queues the result. It does not timestamp scan-out.
             self.chain.Present(1, DXGI_PRESENT(0)).ok()
         }

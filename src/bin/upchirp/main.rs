@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+#[cfg(feature = "annotate")]
+mod annotate;
 #[cfg(feature = "ocr")]
 mod ocr;
 mod output;
@@ -61,6 +63,8 @@ fn dimensions(b: RECT) -> Result<(usize, usize)> {
 use selection::Drag;
 
 struct Shot {
+    #[cfg(feature = "annotate")]
+    editor: Option<annotate::Editor>,
     #[cfg(feature = "ocr")]
     review: Option<ocr::Review>,
     screens: Vec<Image>,
@@ -85,6 +89,26 @@ fn desktop(monitors: &[Monitor]) -> Result<RECT> {
 }
 
 impl Shot {
+    fn final_image(&self) -> Result<Image> {
+        let bounds = self.selected.ok_or(E_INVALIDARG)?;
+        if self.drag.is_some() {
+            return Err(E_ABORT.into());
+        }
+        #[cfg(feature = "annotate")]
+        return annotate::final_image(self.editor.as_ref(), &self.screens, bounds);
+        #[cfg(not(feature = "annotate"))]
+        selected_pixels(&self.screens, bounds)
+    }
+
+    fn redraw(&mut self) -> Result<()> {
+        self.view.draw_with(self.selected, |_target| {
+            #[cfg(feature = "annotate")]
+            if let Some(e) = self.editor.as_mut() {
+                e.draw(_target, self.bounds, self.selected)?;
+            }
+            Ok(())
+        })
+    }
     fn freeze(hwnd: HWND) -> Result<Self> {
         let monitors = monitors()?;
         let bounds = desktop(&monitors)?;
@@ -117,6 +141,8 @@ impl Shot {
         }
         let view = view::View::new(hwnd, bounds, &screens)?;
         Ok(Self {
+            #[cfg(feature = "annotate")]
+            editor: None,
             #[cfg(feature = "ocr")]
             review: None,
             screens,
@@ -194,6 +220,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         match msg {
             TRAY => {
                 let _ = PostMessageW(Some(hwnd), TRAY_EVENT, w, l);
+            }
+            #[cfg(feature = "annotate")]
+            WM_CHAR => {
+                // IMEs can send characters synchronously through DefWindowProcW.
+                let _ = PostMessageW(Some(hwnd), annotate::CHARACTER, w, l);
             }
             WM_CAPTURECHANGED => {
                 let _ = PostMessageW(Some(hwnd), LOST, w, l);
@@ -357,6 +388,20 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
             }
             continue;
         }
+        #[cfg(feature = "annotate")]
+        if let Some(s) = shot.as_mut()
+            && s.drag.is_none()
+        {
+            match annotate::handle(s, &msg) {
+                Ok(true) => continue,
+                Ok(false) => (),
+                Err(_) => {
+                    cancel(hwnd, &mut shot);
+                    alert(None, w!("标注失败，截图已取消。"));
+                    continue;
+                }
+            }
+        }
         if m == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
             cancel(hwnd, &mut shot);
             continue;
@@ -402,14 +447,16 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
                         VK_P if !ctrl && !shift => Some(w!("贴图失败，选区已保留。请重试。")),
                         _ => None,
                     };
-                    if !repeat && let (Some(bounds), Some(message)) = (s.selected, failure) {
-                        let result =
-                            selected_pixels(&s.screens, bounds).and_then(|image| match key {
-                                #[cfg(feature = "pin")]
-                                VK_P => pins.add(image),
-                                VK_S => output::save(hwnd, image),
-                                _ => output::copy(hwnd, &image).map(|_| true),
-                            });
+                    if !repeat
+                        && s.selected.is_some()
+                        && let Some(message) = failure
+                    {
+                        let result = s.final_image().and_then(|image| match key {
+                            #[cfg(feature = "pin")]
+                            VK_P => pins.add(image),
+                            VK_S => output::save(hwnd, image),
+                            _ => output::copy(hwnd, &image).map(|_| true),
+                        });
                         if complete(hwnd, &mut shot, &mut last, result).is_err() {
                             alert(Some(hwnd), message);
                         }
@@ -438,7 +485,7 @@ fn events(hwnd: HWND, icon: &NOTIFYICONDATAW) -> Result<()> {
                 }
                 _ => {}
             }
-            if (m == REDRAW || before != s.selected) && s.view.draw(s.selected).is_err() {
+            if (m == REDRAW || before != s.selected) && s.redraw().is_err() {
                 cancel(hwnd, &mut shot);
                 alert(None, w!("显示失败，请重新截图。"));
             }

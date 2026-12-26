@@ -7,10 +7,12 @@ license = "AGPL-3.0-only"
 [features]
 pin = []
 ocr = ["dep:upchirp-ocr", "windows/ApplicationModel_DataTransfer"]
+annotate = ["dep:upchirp-annotate"]
 
 [dependencies]
 upchirp-ocr = { path = "modules/ocr", optional = true }
 png = "0.18"
+upchirp-annotate = { path = "modules/annotate", optional = true }
 
 [dependencies.windows]
 version = "0.62.2"

@@ -157,6 +157,8 @@ fn hidden_swap_chain_cancel_retry_and_release() -> Result<()> {
         view.draw(None)?;
         view.draw(Some(b))?;
         let mut shot = Some(Shot {
+            #[cfg(feature = "annotate")]
+            editor: None,
             #[cfg(feature = "ocr")]
             review: None,
             screens,
