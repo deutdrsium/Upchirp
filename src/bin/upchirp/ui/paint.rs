@@ -433,6 +433,9 @@ impl Painter {
                             scale,
                             scale,
                         );
+                        if action == Redact {
+                            rt.FillRectangle(&rect(3., 7.5, 14., 5.), self.color(c, a));
+                        }
                         if action == Oval || action == Number {
                             let (rx, ry) = if action == Oval { (7.5, 5.5) } else { (7., 7.) };
                             rt.DrawEllipse(

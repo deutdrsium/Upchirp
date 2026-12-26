@@ -22,7 +22,7 @@ fn missing_groups_shrink_and_recenter() {
         .retain(|a| !matches!(a, Undo | Ocr | Pin | Hang | Save));
     let reduced = state.layout(r, m, 96);
     assert_eq!(reduced.separators.len(), 3);
-    assert_eq!(reduced.buttons.len(), 19);
+    assert_eq!(reduced.buttons.len(), 21);
     let bar = reduced.toolbar.unwrap();
     assert_eq!(bar.left + bar.right, 1600.);
     assert_eq!(bar.left - all.toolbar.unwrap().left, 79.5);
@@ -52,6 +52,73 @@ fn missing_groups_shrink_and_recenter() {
     );
 }
 #[test]
+fn annotation_rows_fit_and_hit_the_visible_options() {
+    assert_eq!(Line.label(), "直线");
+    assert_eq!(Redact.label(), "遮挡");
+    assert_eq!(
+        &ACTIONS[..10],
+        &[
+            Action::Rectangle,
+            Oval,
+            Line,
+            Arrow,
+            Pen,
+            Highlight,
+            Text,
+            Number,
+            Mosaic,
+            Redact
+        ]
+    );
+    for k in [1, 2] {
+        let m = area(0, 0, 860 * k, 500 * k);
+        let r = area(138 * k, 140 * k, 594 * k, 344 * k);
+        for (active, widths, colors, ow) in [
+            (Line, 3, 6, 205.),
+            (Redact, 0, 6, 143.),
+            (Mosaic, 3, 0, 59.),
+        ] {
+            let mut state = State {
+                active: Some(active),
+                ..Default::default()
+            };
+            for show_number in [true, false] {
+                if !show_number {
+                    state.available.retain(|a| *a != Number);
+                }
+                let l = state.layout(r, m, 96 * k as u32);
+                let bar = l.toolbar.unwrap();
+                let options = l.options.unwrap();
+                assert_eq!(
+                    bar.right - bar.left,
+                    if show_number { 629. } else { 599. } * k as f32
+                );
+                assert_eq!(options.right - options.left, ow * k as f32);
+                for panel in [bar, options] {
+                    assert_eq!(panel.left + panel.right, (r.left + r.right) as f32);
+                    assert!(panel.left >= 0. && panel.right <= m.right as f32);
+                }
+                assert_eq!(l.separators.len(), if active == Line { 4 } else { 3 });
+                let expected = state
+                    .available
+                    .iter()
+                    .copied()
+                    .chain((0..widths).map(Width))
+                    .chain((0..colors).map(Color))
+                    .collect::<Vec<_>>();
+                assert_eq!(l.buttons.len(), expected.len());
+                for ((_, b), expected) in l.buttons.iter().zip(expected) {
+                    let p = POINT {
+                        x: ((b.left + b.right) / 2.) as i32,
+                        y: ((b.top + b.bottom) / 2.) as i32,
+                    };
+                    assert_eq!(state.hit_test(&l, p), Some(expected));
+                }
+            }
+        }
+    }
+}
+#[test]
 fn plain_size_appears_once() {
     let m = area(0, 0, 3840, 2160);
     let r = area(500, 300, 1500, 900);
@@ -62,7 +129,7 @@ fn plain_size_appears_once() {
     let l = state.layout(r, m, 96);
     assert!(l.chip.is_some());
     assert_eq!(l.separators.len(), 2);
-    assert_eq!(l.toolbar.unwrap(), rect(762., 914., 476., 38.));
+    assert_eq!(l.toolbar.unwrap(), rect(732., 914., 536., 38.));
     state.available = vec![Cancel, Copy];
     let l = state.layout(r, m, 96);
     assert!(l.separators.is_empty());
@@ -275,6 +342,9 @@ fn renders() -> Result<()> {
                     for (name, x, y, right, bottom, phase) in [
                         ("settled", 138, 140, 594, 344, Phase::Settled),
                         ("hover", 138, 140, 594, 344, Phase::Settled),
+                        ("line", 138, 140, 594, 344, Phase::Settled),
+                        ("redact", 138, 140, 594, 344, Phase::Settled),
+                        ("mosaic", 138, 140, 594, 344, Phase::Settled),
                         ("wide", 0, 0, 0, 0, Phase::Dragging),
                         ("dragging", 138, 140, 470, 231, Phase::Dragging),
                         (
@@ -312,7 +382,12 @@ fn renders() -> Result<()> {
                             area(x * k, y * k, right * k, bottom * k)
                         };
                         let mut state = State {
-                            active: Some(Arrow),
+                            active: Some(match name {
+                                "line" => Line,
+                                "redact" => Redact,
+                                "mosaic" => Mosaic,
+                                _ => Arrow,
+                            }),
                             style,
                             phase,
                             theme,

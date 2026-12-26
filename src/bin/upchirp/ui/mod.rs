@@ -42,12 +42,14 @@ pub enum Phase {
 pub enum Action {
     Rectangle,
     Oval,
+    Line,
     Arrow,
     Pen,
     Highlight,
     Text,
     Number,
     Mosaic,
+    Redact,
     Undo,
     Ocr,
     Pin,
@@ -59,15 +61,17 @@ pub enum Action {
     Color(usize),
 }
 use Action::*;
-pub const ACTIONS: [Action; 15] = [
+pub const ACTIONS: [Action; 17] = [
     Action::Rectangle,
     Oval,
+    Line,
     Arrow,
     Pen,
     Highlight,
     Text,
     Number,
     Mosaic,
+    Redact,
     Undo,
     Ocr,
     Pin,
@@ -84,12 +88,14 @@ impl Action {
             _ => [
                 "矩形",
                 "椭圆",
+                "直线",
                 "箭头",
                 "画笔",
                 "荧光笔",
                 "文字",
                 "序号",
                 "马赛克",
+                "遮挡",
                 "撤销",
                 "取字",
                 "贴图",
@@ -209,13 +215,15 @@ struct Design {
     peak: [f32; 8],
 }
 impl Design {
-    fn option_width(&self) -> f32 {
+    fn option_width(&self, tool: Action) -> f32 {
+        let widths = self.dots.iter().sum::<f32>() + 2. * self.space;
+        let colors = 6. * self.swatch + 5. * self.space;
         2. * self.option_pad
-            + self.dots.iter().sum::<f32>()
-            + 9. * self.space
-            + self.unit
-            + self.pad
-            + 6. * self.swatch
+            + match tool {
+                Redact => colors,
+                Mosaic => widths,
+                _ => widths + 2. * self.space + self.unit + self.pad + colors,
+            }
     }
     fn new(theme: Theme) -> Self {
         let d = theme == Theme::Dark;
@@ -409,12 +417,13 @@ impl State {
         if l.opacity == 0. {
             return l;
         }
-        let groups = [&ACTIONS[..8], &ACTIONS[8..13], &ACTIONS[13..]];
+        let groups = [&ACTIONS[..10], &ACTIONS[10..15], &ACTIONS[15..]];
         let installed = |a: &&Action| self.available.contains(a);
         let count = |g: &[Action]| g.iter().filter(installed).count();
-        let options = self.active.is_some_and(|a| {
-            groups[0].contains(&a) && self.available.contains(&a) && !self.disabled.contains(&a)
+        let tool = self.active.filter(|a| {
+            groups[0].contains(a) && self.available.contains(a) && !self.disabled.contains(a)
         });
+        let option_width = tool.map_or(0., |a| t.option_width(a));
         let groups = groups.into_iter().filter(|g| count(g) > 0);
         let readout = if self.style == Style::Glow {
             readout
@@ -429,14 +438,11 @@ impl State {
             + readout
             + (items - 1) as f32 * t.sep
             + groups.clone().map(count).sum::<usize>() as f32 * t.button;
-        let k = k.min(
-            (m.right - m.left - 2. * t.margin * k)
-                / width.max(if options { t.option_width() } else { 0. }),
-        );
+        let k = k.min((m.right - m.left - 2. * t.margin * k) / width.max(option_width));
         l.scale = k;
         let w = width * k;
         let h = (t.button + 2. * t.pad) * k;
-        let extra = if options {
+        let extra = if tool.is_some() {
             (t.option_gap + t.option_h) * k
         } else {
             0.
@@ -468,31 +474,36 @@ impl State {
                 bx += t.button * k;
             }
         }
-        if options {
-            let ow = t.option_width() * k;
+        if let Some(tool) = tool {
+            let ow = option_width * k;
             let mut ox = left(x + (w - ow) * 0.5, ow);
             let oy = y + h + t.option_gap * k;
             l.options = Some(rect(ox, oy, ow, t.option_h * k));
             ox += t.option_pad * k;
-            for (i, d) in t.dots.iter().enumerate() {
-                l.buttons.push((
-                    Width(i),
-                    rect(
-                        ox - t.space * k * 0.5,
-                        oy,
-                        (d + t.space) * k,
-                        t.option_h * k,
-                    ),
+            if tool != Redact {
+                for (i, d) in t.dots.iter().enumerate() {
+                    l.buttons.push((
+                        Width(i),
+                        rect(
+                            ox - t.space * k * 0.5,
+                            oy,
+                            (d + t.space) * k,
+                            t.option_h * k,
+                        ),
+                    ));
+                    ox += (d + t.space) * k;
+                }
+                if tool == Mosaic {
+                    return l;
+                }
+                l.separators.push(rect(
+                    ox + t.pad * k * 0.5,
+                    oy + t.sep_pad * k,
+                    t.unit * k,
+                    t.gap * k,
                 ));
-                ox += (d + t.space) * k;
+                ox += (t.pad + t.unit + t.space) * k;
             }
-            l.separators.push(rect(
-                ox + t.pad * k * 0.5,
-                oy + t.sep_pad * k,
-                t.unit * k,
-                t.gap * k,
-            ));
-            ox += (t.pad + t.unit + t.space) * k;
             for i in 0..6 {
                 l.buttons.push((
                     Color(i),

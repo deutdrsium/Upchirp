@@ -67,6 +67,7 @@ pub(super) fn build(f: &ID2D1Factory, t: &Design) -> Result<Vec<ID2D1PathGeometr
     Ok(vec![
         lines(&[&[(3., 5.), (17., 5.), (17., 15.), (3., 15.), (3., 5.)]])?,
         lines(&[])?,
+        lines(&[&[(4., 16.), (16., 4.)]])?,
         lines(&[
             &[(4., 16.), (16., 4.)],
             &[(8.5, 4.), (16., 4.), (16., 11.5)],
@@ -107,6 +108,7 @@ pub(super) fn build(f: &ID2D1Factory, t: &Design) -> Result<Vec<ID2D1PathGeometr
             &[(7.7, 3.), (7.7, 17.)],
             &[(12.3, 3.), (12.3, 17.)],
         ])?,
+        lines(&[&[(3., 4.5), (17., 4.5)], &[(3., 15.5), (12., 15.5)]])?,
         path(
             f,
             &[
