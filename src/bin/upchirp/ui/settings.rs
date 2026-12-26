@@ -151,20 +151,32 @@ impl State {
     }
 }
 
+fn compact(text: &str) -> String {
+    text.split('+').map(str::trim).collect::<Vec<_>>().join("+")
+}
+
+struct Chip {
+    area: Rect,
+    text: String,
+}
+
 pub struct Layout {
     pub buttons: Vec<(Action, Rect)>,
     pub panel: Rect,
     pub separator: Option<Rect>,
     scale: f32,
-    chips: Vec<(Feature, Rect, Rect, Rect)>,
+    chips: Vec<[Chip; 3]>,
 }
 impl Layout {
     pub fn hit_test(&self, p: POINT) -> Option<Action> {
         let x = p.x as f32 / self.scale;
         let y = p.y as f32 / self.scale;
+        let inside = |r: &Rect| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
         self.buttons
             .iter()
-            .find(|(_, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+            .find(|(a, r)| {
+                inside(r) || matches!(a, Record(f) if inside(&self.chips[*f as usize][2].area))
+            })
             .map(|b| b.0)
     }
     pub fn next_focus(&self, from: Option<Action>, reverse: bool) -> Action {
@@ -220,68 +232,68 @@ impl Painter {
                 for f in FEATURES {
                     let y = 34. + 48. * f as usize as f32;
                     let (active, wanted) = s.key(f);
-                    let mouse = if f == Capture { s.mouse.as_str() } else { "" };
-                    let compact = !mouse.is_empty() && !wanted.is_empty();
-                    let width = |text: &str| -> Result<f32> {
-                        Ok(if text.is_empty() {
-                            0.
-                        } else if compact {
-                            (self.measure(text)?.ceil() + 8.).max(24.)
-                        } else {
-                            (self.measure(text)?.ceil() + 20.).max(34.)
-                        })
+                    let mouse = if f == Capture && (!active.is_empty() || wanted.is_empty()) {
+                        &s.mouse[..]
+                    } else {
+                        ""
                     };
-                    let mut widths = [width(mouse)?, width(active)?, width(wanted)?];
-                    let mut right = if s.installed(f) { 462. } else { 454. };
-                    if !wanted.is_empty() {
-                        right -= 54.;
-                    }
-                    let gaps =
-                        widths.iter().filter(|&&w| w > 0.).count().saturating_sub(1) as f32 * 6.;
-                    let available = right - 190. - gaps;
-                    if widths.iter().sum::<f32>() > available {
-                        let mut sorted = widths;
-                        sorted.sort_by(f32::total_cmp);
-                        let mut space = available;
-                        for (i, w) in sorted.into_iter().enumerate() {
-                            let cap = space / (3 - i) as f32;
-                            if w >= cap {
-                                widths = widths.map(|v| v.min(cap));
-                                break;
-                            }
-                            space -= w;
+                    let mut chips = [mouse, active, wanted].map(|text| Chip {
+                        area: Rect::default(),
+                        text: compact(text),
+                    });
+                    let edge = if s.installed(f) { 462. } else { 454. };
+                    let available = edge - 190.;
+                    let mut widths = [0.; 3];
+                    for (width, chip) in widths.iter_mut().zip(&chips) {
+                        if !chip.text.is_empty() {
+                            *width = (self.measure(&chip.text)?.ceil() + 20.).max(34.);
                         }
                     }
-                    let mut take = |w: f32| {
-                        let r = rect(right - w, y - 11.5, w, 23.);
-                        if w > 0. {
-                            right -= w + 6.;
-                        }
-                        r
+                    let [mouse, active, wanted] = widths;
+                    let gap = if mouse > 0. && active > 0. { 6. } else { 0. };
+                    let top = mouse + gap + active;
+                    let bottom = if wanted > 0. { wanted + 54. } else { 0. };
+                    let split = if bottom > 0. {
+                        top > 0. && top + 6. + bottom > available
+                    } else {
+                        gap > 0. && top > available
                     };
-                    let bad = take(widths[2]);
-                    let key = take(widths[1]);
-                    let primary = take(widths[0]);
-                    l.chips.push((f, primary, key, bad));
+                    let h = if split { 20. } else { 23. };
+                    let upper = if split { y - 11.5 } else { y };
+                    let lower = if split { y + 11.5 } else { y };
+                    let mut place = |i: usize, right: f32, cy: f32, reserve: f32| -> Result<f32> {
+                        if widths[i] == 0. {
+                            return Ok(right);
+                        }
+                        let width = widths[i].min(right - 190. - reserve);
+                        let chip = &mut chips[i];
+                        if width < widths[i] {
+                            chip.text = self.fit(&chip.text, width - 6.)?;
+                        }
+                        chip.area = rect(right - width, cy - h / 2., width, h);
+                        Ok(right - width - 6.)
+                    };
+                    let mut right = edge;
+                    if wanted > 0. {
+                        right = place(2, edge - 54., lower, 0.)?;
+                    }
+                    if split && wanted == 0. {
+                        place(1, edge, lower, 0.)?;
+                        place(0, edge, upper, 0.)?;
+                    } else {
+                        let reserve = gap + mouse.min((available - gap) / 2.);
+                        let left = place(1, if split { edge } else { right }, upper, reserve)?;
+                        place(0, left, upper, 0.)?;
+                    }
                     if s.installed(f) {
-                        if !active.is_empty() || !wanted.is_empty() {
-                            b.push((
-                                Record(f),
-                                Rect {
-                                    left: if active.is_empty() {
-                                        bad.left
-                                    } else {
-                                        key.left
-                                    },
-                                    right: 462.,
-                                    ..key
-                                },
-                            ));
+                        if let Some(key) = chips[1..].iter().find(|c| !c.text.is_empty()) {
+                            b.push((Record(f), key.area));
                         }
                         if f != Capture {
                             b.push((Toggle(f), rect(474., y - 9., 34., 18.)));
                         }
                     }
+                    l.chips.push(chips);
                 }
             }
             Page::Appearance => {
