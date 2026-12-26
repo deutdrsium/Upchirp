@@ -64,24 +64,41 @@ fn contains(r: RECT, p: POINT) -> bool {
     p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
 }
 fn hit(mark: &Mark, p: POINT) -> bool {
+    let distance = |a: POINT, b: POINT| {
+        let (x, y) = ((b.x - a.x) as f32, (b.y - a.y) as f32);
+        let (u, v) = ((p.x - a.x) as f32, (p.y - a.y) as f32);
+        let t = ((x * u + y * v) / (x * x + y * y).max(1.)).clamp(0., 1.);
+        (x * t - u).hypot(y * t - v)
+    };
     match mark {
         Mark::Rectangle(r, _)
         | Mark::Ellipse(r, _)
         | Mark::Redact(r, _)
         | Mark::Mosaic(r, _)
         | Mark::Text { bounds: r, .. } => contains(*r, p),
-        Mark::Line(a, b, _) | Mark::Arrow(a, b, _) => {
-            let (x, y) = ((b.x - a.x) as f32, (b.y - a.y) as f32);
-            let (u, v) = ((p.x - a.x) as f32, (p.y - a.y) as f32);
-            let t = ((x * u + y * v) / (x * x + y * y).max(1.)).clamp(0., 1.);
-            (x * t - u).hypot(y * t - v) < 7.
+        Mark::Line(a, b, _) | Mark::Arrow(a, b, _) => distance(*a, *b) < 7.,
+        Mark::Pen(path, s) => {
+            let mut last = None;
+            for v in path {
+                let radius = s.width * v.pressure.unwrap_or(1.).max(0.05) / 2.;
+                if distance(v.at, v.at) < radius + 0.5
+                    || last.is_some_and(|(at, old)| distance(at, v.at) < (old + radius) / 2. + 0.5)
+                {
+                    return true;
+                }
+                last = Some((v.at, radius));
+            }
+            false
         }
-        Mark::Pen(path, _) => path
-            .iter()
-            .any(|s| s.at.x.abs_diff(p.x) < 8 && s.at.y.abs_diff(p.y) < 8),
-        Mark::Highlight(path, _) => path
-            .iter()
-            .any(|s| s.x.abs_diff(p.x) < 12 && s.y.abs_diff(p.y) < 12),
+        Mark::Highlight(path, s) => {
+            let radius = s.width / 2. + 0.5;
+            match path.as_slice() {
+                [a] => distance(*a, *a) < radius,
+                _ => path
+                    .windows(2)
+                    .any(|pair| distance(pair[0], pair[1]) < radius),
+            }
+        }
     }
 }
 
@@ -187,7 +204,20 @@ impl Editor {
         }
         let p = self.doc.to_local(desktop)?;
         if self.tool == VK_0 {
-            self.selected = self.doc.marks().iter().rposition(|m| hit(m, p));
+            // flatten paints mosaics, then vectors, then opaque redactions.
+            // max_by_key keeps the last hit within each group.
+            self.selected = self
+                .doc
+                .marks()
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| hit(m, p))
+                .max_by_key(|(_, m)| match m {
+                    Mark::Redact(..) => 2,
+                    Mark::Mosaic(..) => 0,
+                    _ => 1,
+                })
+                .map(|(i, _)| i);
             if self.selected.is_none() {
                 return Ok(());
             }
