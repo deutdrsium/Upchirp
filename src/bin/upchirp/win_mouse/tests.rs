@@ -9,13 +9,43 @@ fn review_escape_retry() {
     assert!(k.key(&g, VK_ESCAPE, true));
     assert_eq!(g.phase.load(SeqCst), ABORT);
     g.reset();
-    assert!(!k.key(&g, VK_ESCAPE, false));
+    assert!(k.key(&g, VK_ESCAPE, false));
     assert!(mouse(&mut k, &g, WM_LBUTTONUP, B));
     assert!(
         mouse(&mut k, &g, WM_LBUTTONDOWN, A),
         "retry leaked to foreground"
     );
     assert_eq!(g.phase.load(SeqCst), HELD);
+}
+
+#[test]
+fn foreground_only_receives_the_next_independent_escape() {
+    let g = Gesture::new();
+    let mut k = Keys::default();
+    assert!(g.begin(A));
+    assert!(k.key(&g, VK_ESCAPE, true));
+    g.reset();
+    let foreground: Vec<_> = [
+        (VK_ESCAPE, true),
+        (VK_E, true),
+        (VK_E, false),
+        (VK_ESCAPE, true),
+        (VK_ESCAPE, false),
+        (VK_ESCAPE, true),
+        (VK_ESCAPE, false),
+    ]
+    .into_iter()
+    .filter(|&(vk, down)| !k.key(&g, vk, down))
+    .collect();
+    assert_eq!(
+        foreground,
+        [
+            (VK_E, true),
+            (VK_E, false),
+            (VK_ESCAPE, true),
+            (VK_ESCAPE, false)
+        ]
+    );
 }
 
 #[test]
@@ -29,23 +59,24 @@ fn repeated_escape_and_late_release_leave_retry_alone() {
             assert!(mouse(&mut k, &g, WM_LBUTTONUP, B));
         }
         assert!(k.key(&g, VK_ESCAPE, true));
-        assert!(!k.key(&g, VK_ESCAPE, true));
+        assert!(k.key(&g, VK_ESCAPE, true));
         assert_eq!(g.phase.load(SeqCst), ABORT);
         g.reset();
         if !released {
             assert!(mouse(&mut k, &g, WM_LBUTTONUP, B));
         }
-        assert!(!k.key(&g, VK_ESCAPE, true));
+        assert!(k.key(&g, VK_ESCAPE, true));
         if !released {
-            assert!(!k.key(&g, VK_ESCAPE, false));
+            assert!(k.key(&g, VK_ESCAPE, false));
         }
         assert!(mouse(&mut k, &g, WM_LBUTTONDOWN, B));
         if released {
-            assert!(!k.key(&g, VK_ESCAPE, true));
-            assert!(!k.key(&g, VK_ESCAPE, false));
+            assert!(k.key(&g, VK_ESCAPE, true));
+            assert!(k.key(&g, VK_ESCAPE, false));
         }
         assert_eq!(g.phase.load(SeqCst), HELD);
         assert!(k.key(&g, VK_ESCAPE, true));
+        assert_eq!(g.phase.load(SeqCst), ABORT);
     }
 }
 
@@ -65,7 +96,7 @@ fn escape_preserves_shortcut_conflicts_and_passes_when_busy() {
         }
         assert_eq!(k.key(&g, VK_ESCAPE, true), !busy);
         assert_eq!(g.phase.load(SeqCst), if busy { BUSY } else { ABORT });
-        assert!(!k.key(&g, VK_ESCAPE, false));
+        assert_eq!(k.key(&g, VK_ESCAPE, false), !busy);
         g.reset();
         assert!(mouse(&mut k, &g, WM_LBUTTONUP, B));
         assert!(!mouse(&mut k, &g, WM_LBUTTONDOWN, A));

@@ -123,7 +123,7 @@ impl Keys {
         if vk == VK_ESCAPE {
             if self.cancelled_escape {
                 self.cancelled_escape = down;
-                return false;
+                return true;
             }
             if down && input.abort() {
                 self.cancelled_escape = true;
@@ -217,10 +217,13 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let down = !event.flags.contains(LLKHF_UP);
                 let vk = VIRTUAL_KEY(event.vkCode as u16);
                 let mut keys = KEYS.get();
-                let cancelled = keys.key(&INPUT, vk, down);
+                let was_cancelled = keys.cancelled_escape;
+                let swallow = keys.key(&INPUT, vk, down);
                 KEYS.set(keys);
-                if cancelled {
-                    wake();
+                if swallow {
+                    if !was_cancelled {
+                        wake();
+                    }
                     return LRESULT(1);
                 }
             }
